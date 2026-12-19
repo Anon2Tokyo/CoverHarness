@@ -1,0 +1,26 @@
+{
+  "character": "example_vocalist",
+  "display_name": "Example Vocalist",
+  "voice_type": "female_soprano_bright",
+  "pitch_range_hz": {
+    "comfort_min": 210,
+    "comfort_max": 660,
+    "sweet_spot_min": 260,
+    "sweet_spot_max": 560,
+    "ceiling_hz": 740
+  },
+  "timbre_traits": [
+    "bright_upper_mid",
+    "delicate_low_register"
+  ],
+  "refs": {
+    "default": "ref_10s.wav",
+    "soft": "ref_soft.wav",
+    "belt": "ref_belt.wav"
+  },
+  "seedvc": {
+    "checkpoint": "",
+    "config": ""
+  },
+  "notes": "Place model.pth and added.index (for RVC v2) and optional reference WAV clips (for Seed-VC / CAMPPlus similarity audit) in models/<character>/."
+}
