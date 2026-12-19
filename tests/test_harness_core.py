@@ -96,3 +96,15 @@ def test_dsp_nodes_and_vocal_auditors_cpu_smoke(tmp_path: Path):
         ctx, {"source_wav": src_wav, "converted_wav": out_wav}
     )
     assert "metrics" in rough and "roughness_flatness_ratio" in rough["metrics"]
+
+
+def test_rvc_post_pitch_shift_preserves_length(tmp_path: Path):
+    from coverharness.converters.rvc_v2 import _apply_post_pitch_shift
+
+    wav = _write_test_tone(tmp_path / "tone.wav", freq=440.0, duration_s=1.0, sr=44100)
+    before, sr_before = sf.read(str(wav), dtype="float32")
+    _apply_post_pitch_shift(wav, semitones=-4.0)
+    after, sr_after = sf.read(str(wav), dtype="float32")
+    assert sr_after == sr_before
+    assert after.shape == before.shape
+    assert np.max(np.abs(after)) > 0.05
