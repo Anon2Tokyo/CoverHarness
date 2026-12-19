@@ -1,0 +1,183 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+coverharness/recipe.py - Recipe JSON 声明式参数契约与严格校验（零隐式黑盒预设）
+"""
+
+import json
+from pathlib import Path
+from typing import Any, Dict, List
+
+
+class RecipeValidationError(ValueError):
+    """Recipe 缺少必填字段或参数非法时抛出。"""
+
+
+def load_recipe(recipe_path: Path) -> Dict[str, Any]:
+    path = Path(recipe_path).expanduser().resolve()
+    if not path.is_file():
+        raise FileNotFoundError(f"Recipe 文件不存在: {path}")
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise RecipeValidationError("Recipe 根节点必须为 JSON 对象")
+    return data
+
+
+def save_recipe(recipe: Dict[str, Any], recipe_path: Path) -> Path:
+    path = Path(recipe_path).expanduser().resolve()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(recipe, ensure_ascii=False, indent=2), encoding="utf-8")
+    return path
+
+
+def validate_convert_recipe(recipe: Dict[str, Any]) -> None:
+    if not recipe.get("character"):
+        raise RecipeValidationError("Recipe 缺少必填字段: character")
+    convert = recipe.get("convert")
+    if not isinstance(convert, dict):
+        raise RecipeValidationError("Recipe 缺少必填对象: convert")
+    if not convert.get("engine"):
+        raise RecipeValidationError("Recipe.convert 缺少必填字段: engine (例如 rvc_v2 或 seed_vc)")
+    if "pitch" not in convert or not isinstance(convert["pitch"], int):
+        raise RecipeValidationError("Recipe.convert 缺少整数必填字段: pitch")
+    if "params" not in convert or not isinstance(convert["params"], dict):
+        raise RecipeValidationError("Recipe.convert 缺少必填参数字典: params（禁止隐式黑盒默认）")
+
+
+def validate_mix_recipe(recipe: Dict[str, Any]) -> None:
+    mix = recipe.get("mix")
+    if not isinstance(mix, dict):
+        raise RecipeValidationError("Recipe 缺少必填对象: mix")
+    vocal_chain = mix.get("vocal_chain")
+    if not isinstance(vocal_chain, list) or not vocal_chain:
+        raise RecipeValidationError("Recipe.mix.vocal_chain 必须为非空 DSP 节点列表")
+    for idx, node in enumerate(vocal_chain):
+        if not isinstance(node, dict) or not node.get("node"):
+            raise RecipeValidationError(f"Recipe.mix.vocal_chain[{idx}] 缺少 'node' 插件名")
+    for req_key in ("balance", "master"):
+        if not isinstance(mix.get(req_key), dict):
+            raise RecipeValidationError(f"Recipe.mix 缺少必填配置对象: {req_key}")
+
+
+def build_recipe_template(character: str, engine: str = "rvc_v2") -> Dict[str, Any]:
+    """生成一份完整的 Recipe 结构模板，供 AI Agent 根据 song_profile.json 填充具体数值。"""
+    if engine == "seed_vc":
+        convert_params: Dict[str, Any] = {
+            "ref_key": "default",
+            "max_ref_sec": 10.0,
+            "diffusion_steps": 40,
+            "cfg_rate": 0.65,
+            "rms_mix_rate": 0.20,
+            "gate_open_threshold": 0.012,
+            "gate_close_threshold": 0.006,
+            "gate_pre_hold_ms": 35.0,
+            "gate_post_hold_ms": 110.0,
+            "gate_fade_ms": 30.0,
+            "vad_threshold": 0.008,
+        }
+    else:
+        convert_params = {
+            "index_rate": 0.50,
+            "protect": 0.40,
+            "volume_envelope": 0.20,
+            "f0_method": "rmvpe",
+        }
+
+    return {
+        "schema_version": "2.0",
+        "character": character,
+        "song_title": "",
+        "rationale": "由 AI Agent 根据 song_profile.json 与角色声学档案定制",
+        "convert": {
+            "engine": engine,
+            "pitch": 0,
+            "inst_pitch": 0,
+            "dereverb_blend": 0.80,
+            "convert_harmony": False,
+            "params": convert_params,
+            "section_overrides": {},
+        },
+        "mix": {
+            "use_pure_instrumental": False,
+            "vocal_chain": [
+                {
+                    "node": "vocal_rider",
+                    "enabled": True,
+                    "params": {
+                        "target_rms_db": -18.5,
+                        "max_boost_db": 2.0,
+                        "max_cut_db": -3.5,
+                        "active_threshold": 0.015,
+                    },
+                },
+                {
+                    "node": "vocal_eq_dynamics",
+                    "enabled": True,
+                    "params": {
+                        "highpass_hz": 80.0,
+                        "warm_hz": 240.0,
+                        "warm_q": 1.1,
+                        "warm_db": 0.0,
+                        "presence_hz": 3600.0,
+                        "presence_q": 1.3,
+                        "presence_db": 0.0,
+                        "air_hz": 10000.0,
+                        "air_db": 0.0,
+                        "deesser_intensity": 0.35,
+                        "comp_mode": "soft",
+                        "comp1_threshold_db": -16.0,
+                        "comp1_ratio": 2.5,
+                        "comp1_makeup_db": 0.5,
+                        "comp2_threshold_db": -22.0,
+                        "comp2_ratio": 1.6,
+                        "comp2_makeup_db": 0.5,
+                    },
+                },
+                {
+                    "node": "studio_reverb_send",
+                    "enabled": True,
+                    "params": {
+                        "room_size": 0.62,
+                        "damping": 0.65,
+                        "width": 0.88,
+                        "wet_level": 0.18,
+                        "pre_delay_ms": 30.0,
+                        "hp_hz": 220.0,
+                        "lp_hz": 5500.0,
+                    },
+                },
+                {
+                    "node": "stereo_delay_send",
+                    "enabled": False,
+                    "params": {
+                        "delay_ms": 240.0,
+                        "feedback": 0.18,
+                        "wet_level": 0.06,
+                        "hp_hz": 300.0,
+                        "lp_hz": 4000.0,
+                    },
+                },
+            ],
+            "balance": {
+                "vocal_gain_db": 0.5,
+                "inst_gain_db": -0.5,
+                "harmony_gain_db": -8.0,
+                "sidechain_enabled": True,
+                "sidechain_threshold": 0.04,
+                "sidechain_ratio": 1.8,
+                "sidechain_attack_ms": 18.0,
+                "sidechain_release_ms": 200.0,
+            },
+            "master": {
+                "target_lufs": -14.0,
+                "target_tp": -1.0,
+                "target_lra": 9.0,
+                "export_flac": True,
+                "output_suffix": "",
+            },
+        },
+        "audit": {
+            "vocal_auditors": ["vocal_artifact_auditor"],
+            "mix_auditors": ["mix_reference_auditor"],
+        },
+    }
