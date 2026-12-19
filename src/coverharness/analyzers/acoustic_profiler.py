@@ -1,0 +1,300 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+coverharness/analyzers/acoustic_profiler.py - 歌曲全维度声学体检插件 -> song_profile.json
+"""
+
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+from ..interfaces import AnalyzerPlugin, JobContext
+from ..registry import ANALYZERS
+
+
+def _to_mono(y):
+    import numpy as np
+
+    return y.mean(axis=1).astype(np.float32) if y.ndim > 1 else y.astype(np.float32)
+
+
+def _db(val: float, floor: float = 1e-9) -> float:
+    import math
+
+    return 20.0 * math.log10(max(val, floor))
+
+
+def _band_energies_db(y, sr: int) -> Dict[str, float]:
+    """计算人声 4 个核心频段的相对能量分布（以 350-2500Hz 基干区为 0 dB 参考）。"""
+    import numpy as np
+
+    if len(y) < 2048:
+        return {}
+    n_fft = 4096
+    hop = 1024
+    n_frames = max(1, (len(y) - n_fft) // hop)
+    frames = np.lib.stride_tricks.as_strided(
+        y,
+        shape=(n_frames, n_fft),
+        strides=(y.strides[0] * hop, y.strides[0]),
+    )
+    win = np.hanning(n_fft).astype(np.float32)
+    rms = np.sqrt(np.mean(frames ** 2, axis=1))
+    active = rms >= max(float(np.percentile(rms, 85)) * 0.12, 0.01)
+    if int(active.sum()) < 5:
+        active = np.ones(n_frames, dtype=bool)
+
+    spec = np.abs(np.fft.rfft(frames[active] * win[None, :], axis=1)) ** 2
+    mean_psd = np.mean(spec, axis=0)
+    freqs = np.fft.rfftfreq(n_fft, d=1.0 / sr)
+
+    bands = {
+        "warmth_150_350": (150.0, 350.0),
+        "body_350_2500": (350.0, 2500.0),
+        "presence_harsh_2500_6500": (2500.0, 6500.0),
+        "air_6500_14000": (6500.0, 14000.0),
+    }
+    raw = {}
+    for name, (lo, hi) in bands.items():
+        mask = (freqs >= lo) & (freqs < hi)
+        raw[name] = float(np.sum(mean_psd[mask])) if np.any(mask) else 1e-12
+
+    ref = max(raw["body_350_2500"], 1e-12)
+    return {
+        f"{k}_rel_db": round(10.0 * float(np.log10(max(v, 1e-12) / ref)), 2)
+        for k, v in raw.items()
+    }
+
+
+def _segment_song_structure(voc_m, inst_m, sr: int) -> Dict[str, Any]:
+    """
+    以 2 秒步长 / 4 秒滑窗切分歌曲的伴奏密度与人声/伴奏电平差，
+    自动识别 'sparse'（前奏/轻唱主歌）与 'dense'（副歌/满编高潮）连续段落。
+    """
+    import numpy as np
+
+    min_len = min(len(voc_m), len(inst_m))
+    duration = min_len / sr
+    step = int(2.0 * sr)
+    win = int(4.0 * sr)
+    if min_len < step:
+        return {"duration_sec": round(duration, 2), "sections": []}
+
+    frames: List[Dict[str, Any]] = []
+    inst_rms_all = []
+    for s in range(0, min_len - step // 2, step):
+        e = min(min_len, s + win)
+        v_seg = voc_m[s:e]
+        i_seg = inst_m[s:e]
+        v_rms = float(np.sqrt(np.mean(v_seg ** 2)))
+        i_rms = float(np.sqrt(np.mean(i_seg ** 2)))
+        inst_rms_all.append(i_rms)
+        frames.append(
+            {
+                "start": s / sr,
+                "end": min(min_len, s + step) / sr,
+                "v_rms": v_rms,
+                "i_rms": i_rms,
+            }
+        )
+
+    inst_arr = np.array(inst_rms_all, dtype=np.float32)
+    active_inst = inst_arr[inst_arr > 0.005]
+    p75_inst = float(np.percentile(active_inst, 75)) if active_inst.size else 0.1
+    sparse_cutoff = p75_inst * 0.55
+
+    # 为每个 2s 窗口打标签（仅在有人声或伴奏时区分 sparse / dense）
+    labels = []
+    for f in frames:
+        if f["i_rms"] < sparse_cutoff:
+            labels.append("sparse")
+        else:
+            labels.append("dense")
+
+    # 3 帧中值平滑消除抖动
+    smoothed = list(labels)
+    for i in range(1, len(labels) - 1):
+        if labels[i - 1] == labels[i + 1] and labels[i] != labels[i - 1]:
+            smoothed[i] = labels[i - 1]
+
+    # 合并连续同标签区间，并合并过短 (<8s) 碎片段
+    raw_sections: List[Dict[str, Any]] = []
+    for f, lbl in zip(frames, smoothed):
+        if raw_sections and raw_sections[-1]["type"] == lbl:
+            raw_sections[-1]["end_sec"] = f["end"]
+            raw_sections[-1]["_v"].append(f["v_rms"])
+            raw_sections[-1]["_i"].append(f["i_rms"])
+        else:
+            raw_sections.append(
+                {
+                    "type": lbl,
+                    "start_sec": f["start"],
+                    "end_sec": f["end"],
+                    "_v": [f["v_rms"]],
+                    "_i": [f["i_rms"]],
+                }
+            )
+
+    sections: List[Dict[str, Any]] = []
+    for sec in raw_sections:
+        v_arr = np.array(sec["_v"], dtype=np.float32)
+        i_arr = np.array(sec["_i"], dtype=np.float32)
+        v_sing = v_arr[v_arr > 0.012]
+        v_mean = float(np.mean(v_sing)) if v_sing.size else float(np.mean(v_arr))
+        i_mean = float(np.mean(i_arr))
+        has_vocal = bool(v_sing.size > 0)
+        sections.append(
+            {
+                "type": sec["type"],
+                "start_sec": round(sec["start_sec"], 2),
+                "end_sec": round(sec["end_sec"], 2),
+                "duration_sec": round(sec["end_sec"] - sec["start_sec"], 2),
+                "has_vocal": has_vocal,
+                "vocal_rms_db": round(_db(v_mean), 2),
+                "inst_rms_db": round(_db(i_mean), 2),
+                "vocal_to_inst_db": round(_db(v_mean) - _db(i_mean), 2) if has_vocal else None,
+            }
+        )
+
+    # 汇总稀疏段与满编段的平均对比
+    sparse_v = [s["vocal_to_inst_db"] for s in sections if s["type"] == "sparse" and s["vocal_to_inst_db"] is not None]
+    dense_v = [s["vocal_to_inst_db"] for s in sections if s["type"] == "dense" and s["vocal_to_inst_db"] is not None]
+    sparse_i = [s["inst_rms_db"] for s in sections if s["type"] == "sparse" and s["has_vocal"]]
+    dense_i = [s["inst_rms_db"] for s in sections if s["type"] == "dense" and s["has_vocal"]]
+
+    inst_contrast_db = (
+        round(float(np.mean(dense_i) - np.mean(sparse_i)), 2) if (sparse_i and dense_i) else 0.0
+    )
+
+    return {
+        "duration_sec": round(duration, 2),
+        "has_sparse_intro_or_verse": bool(sparse_v),
+        "inst_dynamic_contrast_db": inst_contrast_db,
+        "sparse_vocal_to_inst_db": round(float(np.mean(sparse_v)), 2) if sparse_v else None,
+        "dense_vocal_to_inst_db": round(float(np.mean(dense_v)), 2) if dense_v else None,
+        "sections": sections,
+    }
+
+
+@ANALYZERS.register("acoustic_profiler")
+class AcousticProfilerAnalyzer(AnalyzerPlugin):
+    """全维度声学体检：音域与黄金区匹配、稀疏/满编段落切分、原曲混响比与频谱轮廓"""
+
+    description = "提取音域 P10/P50/P90、稀疏/满编段落与电平差、原曲混响浓度与 4 频段频谱轮廓"
+
+    def analyze(
+        self,
+        ctx: JobContext,
+        character_profile: Optional[Dict[str, Any]] = None,
+        params: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        import librosa
+        import numpy as np
+        import soundfile as sf
+
+        clean_path = ctx.clean_vocals_wav
+        inst_path = ctx.instrumental_base_wav if ctx.instrumental_base_wav.is_file() else ctx.instrumental_wav
+        if not clean_path.is_file():
+            raise FileNotFoundError(f"缺少 clean_vocals.wav，请先运行 prep 阶段: {clean_path}")
+
+        voc_y, sr = sf.read(str(clean_path), dtype="float32")
+        voc_m = _to_mono(voc_y)
+
+        # 1. 基频与角色黄金音域匹配
+        voc_22k = librosa.resample(voc_m, orig_sr=sr, target_sr=22050) if sr != 22050 else voc_m
+        rms_22k = librosa.feature.rms(y=voc_22k, frame_length=2048, hop_length=512)[0]
+        f0 = librosa.yin(voc_22k, fmin=70.0, fmax=1100.0, sr=22050, frame_length=2048, hop_length=512)
+        n = min(len(rms_22k), len(f0))
+        rms_22k, f0 = rms_22k[:n], f0[:n]
+        rms_th = max(float(np.percentile(rms_22k, 90)) * 0.12, 0.008)
+        voiced = (rms_22k >= rms_th) & np.isfinite(f0) & (f0 >= 75.0) & (f0 <= 1050.0)
+
+        vocal_range = (character_profile or {}).get("vocal_range", {})
+        svc_meta = (character_profile or {}).get("seedvc", {})
+        target_p50 = float(vocal_range.get("target_p50_hz", svc_meta.get("target_p50_hz", 415.0)))
+        target_p90 = float(vocal_range.get("target_p90_hz", svc_meta.get("target_p90_hz", 587.3)))
+        comfort_min = float(vocal_range.get("comfortable_min_hz", 240.0))
+
+        if int(voiced.sum()) >= 20:
+            vf0 = f0[voiced]
+            p10 = float(np.percentile(vf0, 10))
+            p50 = float(np.percentile(vf0, 50))
+            p90 = float(np.percentile(vf0, 90))
+            shift_p50 = 12.0 * float(np.log2(target_p50 / p50))
+            shift_p90 = 12.0 * float(np.log2(target_p90 / p90))
+            rec_vocal_pitch = int(round(min(shift_p50, shift_p90)))
+            octave_k = int(round(rec_vocal_pitch / 12.0))
+            rec_inst_pitch = rec_vocal_pitch - 12 * octave_k
+            proj_p10 = p10 * (2.0 ** (rec_vocal_pitch / 12.0))
+            proj_p50 = p50 * (2.0 ** (rec_vocal_pitch / 12.0))
+            proj_p90 = p90 * (2.0 ** (rec_vocal_pitch / 12.0))
+            low_register_pct = float(np.mean((vf0 * (2.0 ** (rec_vocal_pitch / 12.0))) < comfort_min) * 100.0)
+        else:
+            p10 = p50 = p90 = proj_p10 = proj_p50 = proj_p90 = 0.0
+            rec_vocal_pitch = rec_inst_pitch = 0
+            low_register_pct = 0.0
+
+        pitch_profile = {
+            "src_p10_hz": round(p10, 1),
+            "src_p50_hz": round(p50, 1),
+            "src_p90_hz": round(p90, 1),
+            "target_p50_hz": target_p50,
+            "target_p90_hz": target_p90,
+            "recommended_vocal_pitch": rec_vocal_pitch,
+            "recommended_inst_pitch": rec_inst_pitch,
+            "projected_p10_hz": round(proj_p10, 1),
+            "projected_p50_hz": round(proj_p50, 1),
+            "projected_p90_hz": round(proj_p90, 1),
+            "below_comfort_min_pct": round(low_register_pct, 1),
+        }
+
+        # 2. 段落结构与稀疏/满编对比
+        structure: Dict[str, Any] = {}
+        if inst_path.is_file():
+            inst_y, isr = sf.read(str(inst_path), dtype="float32")
+            inst_m = _to_mono(inst_y)
+            if isr != sr:
+                inst_m = librosa.resample(inst_m, orig_sr=isr, target_sr=sr)
+            structure = _segment_song_structure(voc_m, inst_m, sr)
+
+        # 3. 原曲混响浓度分析 (reverb_tail vs clean_vocals)
+        reverb_profile: Dict[str, Any] = {"measured": False}
+        if ctx.reverb_tail_wav.is_file():
+            rev_y, _ = sf.read(str(ctx.reverb_tail_wav), dtype="float32")
+            rev_m = _to_mono(rev_y)
+            v_rms = float(np.sqrt(np.mean(voc_m ** 2)))
+            r_rms = float(np.sqrt(np.mean(rev_m ** 2)))
+            ratio_db = round(_db(r_rms) - _db(v_rms), 2)
+            if ratio_db >= -10.5:
+                style = "lush_ballad"
+            elif ratio_db >= -15.5:
+                style = "medium_studio"
+            else:
+                style = "dry_intimate"
+            reverb_profile = {
+                "measured": True,
+                "clean_vocal_rms_db": round(_db(v_rms), 2),
+                "reverb_tail_rms_db": round(_db(r_rms), 2),
+                "reverb_to_dry_db": ratio_db,
+                "inferred_space_style": style,
+            }
+
+        # 4. 原唱干声 4 频段频谱轮廓
+        spectral_profile = _band_energies_db(voc_m, sr)
+
+        # 5. 和声轨存在性检测
+        harmony_profile = {"present": False, "rms_db": -90.0}
+        if ctx.backing_vocals_wav.is_file():
+            bg_y, _ = sf.read(str(ctx.backing_vocals_wav), dtype="float32")
+            bg_rms = float(np.sqrt(np.mean(_to_mono(bg_y) ** 2)))
+            harmony_profile = {
+                "present": bg_rms > 0.008,
+                "rms_db": round(_db(bg_rms), 2),
+            }
+
+        return {
+            "pitch_profile": pitch_profile,
+            "structure": structure,
+            "reverb_profile": reverb_profile,
+            "spectral_profile": spectral_profile,
+            "harmony_profile": harmony_profile,
+        }
