@@ -1,0 +1,40 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+
+# Local runtime & private workspace
+coverharness.toml
+cache/
+workspace/
+output/
+engine/
+models/
+
+# Audio & model artifacts (never commit weights or copyrighted media)
+*.pth
+*.pt
+*.ckpt
+*.bin
+*.safetensors
+*.onnx
+*.index
+*.wav
+*.flac
+*.mp3
+*.m4a
+*.ogg
+*.opus
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

@@ -1,0 +1,27 @@
+# Copy this file to `coverharness.toml` in your working directory (or set COVERHARNESS_CONFIG).
+# Any setting here can also be overridden via COVERHARNESS_* environment variables.
+
+[paths]
+# Root workspace & output directories (relative to current working directory by default)
+models_dir = "./models"
+workspace_dir = "./workspace"
+output_dir = "./output"
+cache_dir = "./cache"
+
+[binaries]
+# Leave empty to auto-detect `ffmpeg` / `ffprobe` from PATH or `./engine/bin`
+ffmpeg = ""
+ffprobe = ""
+
+[backends]
+# Path to a local Applio (RVC v2) installation containing `core.py`
+applio_dir = "./engine/Applio"
+# Path to a local Seed-VC installation containing `inference.py` (and optional `campplus_cn_common.bin`)
+seed_vc_dir = ""
+# Optional explicit path to CAMPPlus weights for `speaker_similarity_auditor`
+campplus_ckpt = ""
+
+[runtime]
+# Redirect HF_HOME, TORCH_HOME, TEMP, and TMP into `cache_dir` to avoid filling your OS drive
+isolate_cache = true
+cuda_visible_devices = "0"
