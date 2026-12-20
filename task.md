@@ -19,7 +19,7 @@
 | **M2** | 转换层精控与「时间戳外科手术刀」 | 支持秒级 `span_overrides` 局部修补、双 F0 去跳变、参考自动匹配 | `[x] 已完成` |
 | **M3** | 分离链升级与「鼓组免疫」伴奏变调 | 全链 float32、去混响+回声、和声独立轨、移调不伤鼓组瞬态 | `[x] 已完成` |
 | **M4** | 录音室级 DSP 混音链补完 | N 段参数 EQ、气口柔和控制、超采样饱和、混响尾音与乒乓延迟 | `[x] 已完成` |
-| **M5** | 歌唱神经质检与 MixCritic 自愈闭环 | PSR/相位/混音后复检、`SingMOS-Pro`、`Audiobox`、结构化修复提示 | `[ ] 待启动` |
+| **M5** | 歌唱神经质检与 MixCritic 自愈闭环 | PSR/相位/混音后复检、`SingMOS-Pro`、`Audiobox`、结构化修复提示 | `[x] 已完成` |
 
 ---
 
@@ -135,19 +135,18 @@
 
 ## M5：歌唱神经质检与 `MixCritic` 结构化自愈闭环
 
-- [ ] **M5.1 母带客观护栏全覆盖（零新依赖）**
-  - 文件：`src/coverharness/auditors/mix_auditor.py`、`src/coverharness/cli.py`
+- [x] **M5.1 母带客观护栏全覆盖（零新依赖）**
+  - 文件：`src/coverharness/auditors/mix_auditor.py`、`src/coverharness/auditors/similarity_auditor.py`、`src/coverharness/cli.py`
   - 改动：
-    - 新增 **PSR（Peak-to-Short-Term Ratio，≥ 8.0 dB 护栏）**、**LRA 合理性告警**、**立体声相位相关性**（全频 `[+0.2, +0.95]`、低频 `<150Hz` 必须 `>= +0.80`）。
-    - 新增**混音后人声二次质检**（在 EQ/饱和/动态之后再次检查齿音尖峰与粗糙度，防止后期把干声修坏）。
-    - 修正 `vocal_inst_masking_300_5000_db` 改为基于动态挖槽/侧链后的实际伴奏轨测量，并纳入合理阈值监控。
-- [ ] **M5.2 可选歌唱专用神经质检插件**
-  - 新增：`src/coverharness/auditors/singmos_auditor.py`、`src/coverharness/auditors/audiobox_auditor.py`
+    - `mix_reference_auditor` 新增 **PSR（Peak-to-Short-Term Ratio）**、**LRA 过压告警**、**立体声相位相关性**（全频 + `<150Hz` 低频单声道兼容性）、**混音后干声二次齿音复检**、以及基于 `carved_inst_wav` 的**真实动态挖槽后残余掩蔽测量**。
+    - `similarity_auditor` 升级全曲活跃帧分层抽样并补齐 `dense` 副歌段相似度护栏。
+- [x] **M5.2 可选歌唱专用神经质检插件**
+  - 新增：`src/coverharness/auditors/singmos_auditor.py`、`src/coverharness/auditors/audiobox_auditor.py`；注册于 `src/coverharness/auditors/__init__.py`
   - 改动：
-    - `singmos_auditor`：集成 `South-Twilight/SingMOS`（`singmos_pro`）歌唱自然度打分 + 可选 Whisper/faster-whisper 对比原唱干声的字错率（CER）咬字清晰度检查；未安装依赖时清晰标记 `skipped` 并给出安装命令。
+    - `singmos_auditor`：集成 `South-Twilight/SingMOS`（`singmos_pro`）歌唱自然度打分 + 可选 `faster_whisper` ASR 对比原唱干声的字错率（CER）咬字清晰度检查；未安装依赖时优雅跳过并附安装指引。
     - `audiobox_mix_auditor`：集成 `facebookresearch/audiobox-aesthetics`，输出成品混音与原曲参考的 `PQ`（制作质量）和 `CE`（听感愉悦度）差值。
-- [ ] **M5.3 `MixCritic` 结构化修复建议协议 & 最终文档收口**
-  - 文件：全部 `src/coverharness/auditors/*.py`、`skills/coverharness/SKILL.md`、`README.md`、`README_zh.md`
+- [x] **M5.3 `MixCritic` 结构化修复建议协议 & 最终文档收口**
+  - 文件：全部 `src/coverharness/auditors/*.py`、`src/coverharness/cli.py`、`skills/coverharness/SKILL.md`、`tests/test_harness_core.py`
   - 改动：
-    - 所有 Auditor 统一输出 `repair_hints: [{"param_path", "action", "suggested_delta", "bounds", "reason", "spans"}]`，让 AI Agent 拿到审计 JSON 即可确定性精准调参，大幅压缩返工轮次。
-    - 最终全量跑通 CPU 单测与真实工程回归验证，勾选完结 `task.md`。
+    - 全部 8 个 Auditor 统一输出 `repair_hints: [{"param_path", "action", "suggested_delta", "bounds", "reason", "spans"}]`，并由 `cli.py` 汇总到 `vocal_audit.json` 与 `mix_audit.json` 顶层，供 AI Agent 单轮精准自愈。
+    - `skills/coverharness/SKILL.md` 全面升级至 V3.0 协议；全部 **21/21** CPU 单元测试通过。

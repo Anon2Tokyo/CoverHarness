@@ -70,7 +70,9 @@ class SpeakerSimilarityAuditor(AuditorPlugin):
             active_idx = np.where(rms >= max(float(np.percentile(rms, 85)) * 0.15, 0.01))[0]
             if len(active_idx) < 50:
                 return None
-            chunks = [arr_16k[i * hop : (i + 1) * hop] for i in active_idx[:2500]]
+            if len(active_idx) > 2500:
+                active_idx = active_idx[np.linspace(0, len(active_idx) - 1, 2500, dtype=int)]
+            chunks = [arr_16k[i * hop : (i + 1) * hop] for i in active_idx]
             voiced = np.concatenate(chunks).astype(np.float32)
             t = torch.from_numpy(voiced).unsqueeze(0).to(device)
             feat = torchaudio.compliance.kaldi.fbank(t, num_mel_bins=80, dither=0, sample_frequency=16000)
@@ -114,18 +116,54 @@ class SpeakerSimilarityAuditor(AuditorPlugin):
             torch.cuda.empty_cache()
 
         warnings: List[str] = []
+        repair_hints: List[Dict[str, Any]] = []
         if overall_sim < min_sim:
             warnings.append(
                 f"整体声纹相似度偏低 ({overall_sim:.3f} < {min_sim:.2f})，建议提高 index_rate 或切换参考干声"
+            )
+            repair_hints.append(
+                {
+                    "param_path": "convert.params.index_rate",
+                    "action": "increase",
+                    "suggested_delta": 0.12,
+                    "bounds": [0.25, 0.70],
+                    "reason": f"整体声纹相似度 {overall_sim:.3f} < {min_sim:.2f}",
+                    "spans": [],
+                }
             )
         if "sparse" in section_sims and section_sims["sparse"] < min_sim - 0.04:
             warnings.append(
                 f"稀疏段(开头/主歌)声纹相似度偏低 ({section_sims['sparse']:.3f})，建议在 sparse 覆盖中提高 index_rate 或改用 ref_mid"
             )
+            repair_hints.append(
+                {
+                    "param_path": "convert.section_overrides.sparse.index_rate",
+                    "action": "increase",
+                    "suggested_delta": 0.12,
+                    "bounds": [0.20, 0.65],
+                    "reason": f"稀疏段声纹相似度 {section_sims['sparse']:.3f} 偏低",
+                    "spans": [],
+                }
+            )
+        if "dense" in section_sims and section_sims["dense"] < min_sim - 0.04:
+            warnings.append(
+                f"满编段(副歌)声纹相似度偏低 ({section_sims['dense']:.3f})，建议检查副歌是否逼近音域天花板或换用 belt 参考干声"
+            )
+            repair_hints.append(
+                {
+                    "param_path": "convert.section_overrides.dense.ref_key",
+                    "action": "set",
+                    "suggested_delta": "belt",
+                    "bounds": ["default", "mid", "belt"],
+                    "reason": f"满编副歌段声纹相似度 {section_sims['dense']:.3f} 偏低",
+                    "spans": [],
+                }
+            )
 
         return {
             "passed": len(warnings) == 0,
             "warnings": warnings,
+            "repair_hints": repair_hints,
             "metrics": {
                 "ref_audio": ref_wav.name,
                 "overall_cosine_similarity": overall_sim,

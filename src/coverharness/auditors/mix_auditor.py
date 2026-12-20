@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from ..analyzers.acoustic_profiler import _band_energies_db, _db, _to_mono
+from ..analyzers.features import analyze_master_fingerprint, analyze_sibilance_and_breath
 from ..interfaces import AuditorPlugin, JobContext
 from ..registry import AUDITORS
 
@@ -78,30 +79,43 @@ class MixReferenceAuditor(AuditorPlugin):
         eval_wav = targets.get("eval_wav")
         mix_m = None
         sr = 44100
-        if ctx.input_wav.is_file():
-            if eval_wav and Path(eval_wav).is_file():
-                mix_y, sr = sf.read(str(eval_wav), dtype="float32")
-            else:
-                tmp_wav = ctx.job_dir / "_audit_mix_tmp.wav"
-                subprocess.run(
-                    [
-                        ctx.ffmpeg_bin,
-                        "-y",
-                        "-hide_banner",
-                        "-loglevel",
-                        "error",
-                        "-i",
-                        str(mix_path),
-                        "-ar",
-                        "44100",
-                        "-ac",
-                        "2",
-                        str(tmp_wav),
-                    ],
-                    check=True,
-                )
-                mix_y, sr = sf.read(str(tmp_wav), dtype="float32")
-                tmp_wav.unlink(missing_ok=True)
+        master_fp: Dict[str, Any] = {"measured": False}
+        decoded_tmp: Optional[Path] = None
+        mix_eval_path: Optional[Path] = None
+
+        if eval_wav and Path(eval_wav).is_file():
+            mix_eval_path = Path(eval_wav)
+        elif mix_path.is_file():
+            decoded_tmp = ctx.job_dir / "_audit_mix_tmp.wav"
+            subprocess.run(
+                [
+                    ctx.ffmpeg_bin,
+                    "-y",
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-i",
+                    str(mix_path),
+                    "-c:a",
+                    "pcm_f32le",
+                    "-ar",
+                    "44100",
+                    "-ac",
+                    "2",
+                    str(decoded_tmp),
+                ],
+                check=True,
+            )
+            mix_eval_path = decoded_tmp
+
+        if mix_eval_path and mix_eval_path.is_file():
+            try:
+                master_fp = analyze_master_fingerprint(mix_eval_path)
+            except Exception:
+                master_fp = {"measured": False}
+
+        if ctx.input_wav.is_file() and mix_eval_path and mix_eval_path.is_file():
+            mix_y, sr = sf.read(str(mix_eval_path), dtype="float32")
             orig_y, osr = sf.read(str(ctx.input_wav), dtype="float32")
             mix_m = _to_mono(mix_y)
             orig_m = _to_mono(orig_y)
@@ -153,9 +167,25 @@ class MixReferenceAuditor(AuditorPlugin):
                     mix_diff = _sec_rms_db(mix_m, sr, dense_secs) - _sec_rms_db(mix_m, sr, sparse_secs)
                     sparse_contrast_delta = round(mix_diff - orig_diff, 2)
 
-        # 3. 真实混响湿干比审计 (dry_vocal_wav vs vocal_wav，保持立体声总能量避免下混抵消 Side 湿声)
+        if decoded_tmp is not None:
+            decoded_tmp.unlink(missing_ok=True)
+
+        # 3. 真实混响湿干比审计 + 混音后人声二次齿音复检（防止后期 EQ/空气架/饱和把干声弄刺）
         voc_p = Path(targets["vocal_wav"]) if targets.get("vocal_wav") else (ctx.job_dir / "converted_vocals.wav")
         dry_p = Path(targets["dry_vocal_wav"]) if targets.get("dry_vocal_wav") else None
+        post_dsp_sib_crest_db: Optional[float] = None
+        post_dsp_sib_delta_db: Optional[float] = None
+        if dry_p and dry_p.is_file():
+            try:
+                dy_chk, dsr_chk = sf.read(str(dry_p), dtype="float32")
+                sib_post = analyze_sibilance_and_breath(_to_mono(dy_chk), dsr_chk)
+                if sib_post.get("measured"):
+                    post_dsp_sib_crest_db = float(sib_post["sibilance_crest_db"])
+                    orig_sib = (profile.get("sibilance_breath_profile") or {}).get("sibilance_crest_db")
+                    if orig_sib is not None:
+                        post_dsp_sib_delta_db = round(post_dsp_sib_crest_db - float(orig_sib), 2)
+            except Exception:
+                pass
         if dry_p and dry_p.is_file() and voc_p.is_file() and dry_p.resolve() != voc_p.resolve():
             try:
                 dy, dsr = sf.read(str(dry_p), dtype="float32")
@@ -180,12 +210,15 @@ class MixReferenceAuditor(AuditorPlugin):
             except Exception:
                 pass
 
-        # 4. 300-5000Hz 人声/伴奏频谱掩蔽比 + 分段落 K-weighted V/I 偏差评估（计入实际 mix gain）
+        # 4. 300-5000Hz 人声/伴奏频谱掩蔽比（优先基于挖槽后的 carved_inst_wav 测量真实残余掩蔽）+ 分段落 K-weighted V/I 偏差
+        carved_inst_p = Path(targets["carved_inst_wav"]) if targets.get("carved_inst_wav") else None
         inst_p = Path(targets["inst_wav"]) if targets.get("inst_wav") else (
             ctx.instrumental_base_wav if ctx.instrumental_base_wav.is_file() else ctx.instrumental_wav
         )
         v_gain_lin = float(10.0 ** (float(targets.get("vocal_gain_db", 0.0)) / 20.0))
         i_gain_lin = float(10.0 ** (float(targets.get("inst_gain_db", 0.0)) / 20.0))
+        masking_inst_p = carved_inst_p if (carved_inst_p and carved_inst_p.is_file()) else inst_p
+        masking_used_carved = bool(carved_inst_p and carved_inst_p.is_file())
         if voc_p.is_file() and inst_p.is_file():
             try:
                 from scipy.signal import butter, sosfilt
@@ -194,17 +227,22 @@ class MixReferenceAuditor(AuditorPlugin):
                 vy, vsr = sf.read(str(voc_p), dtype="float32")
                 iy, isr = sf.read(str(inst_p), dtype="float32")
                 vm, im = _to_mono(vy) * v_gain_lin, _to_mono(iy) * i_gain_lin
+                if masking_used_carved:
+                    ciy, cisr = sf.read(str(masking_inst_p), dtype="float32")
+                    im_mask = _to_mono(ciy)  # carved_inst_wav 已包含 inst_gain
+                else:
+                    im_mask = im
                 if vsr != isr:
                     import librosa
 
                     vm = librosa.resample(vm, orig_sr=vsr, target_sr=isr).astype(np.float32)
                     vsr = isr
-                nm = min(len(vm), len(im))
+                nm = min(len(vm), len(im), len(im_mask))
                 if nm >= vsr:
                     nyq = vsr * 0.5
                     sos = butter(2, [300.0 / nyq, min(5000.0, nyq * 0.9) / nyq], btype="band", output="sos")
                     vb = sosfilt(sos, vm[:nm]).astype(np.float32)
-                    ib = sosfilt(sos, im[:nm]).astype(np.float32)
+                    ib = sosfilt(sos, im_mask[:nm]).astype(np.float32)
                     hop = max(1, int(vsr * 0.02))
                     nf = nm // hop
                     v_rms = np.sqrt(np.mean(vb[: nf * hop].reshape(nf, hop) ** 2, axis=1) + 1e-12)
@@ -271,56 +309,252 @@ class MixReferenceAuditor(AuditorPlugin):
             except Exception:
                 pass
 
+        cfg = params or {}
+        min_psr_db = float(cfg.get("min_psr_db", 6.5))
+        min_phase_full = float(cfg.get("min_phase_corr_full", 0.10))
+        min_phase_low = float(cfg.get("min_phase_corr_low_150hz", 0.70))
+        measured_psr_db = master_fp.get("psr_db") if master_fp.get("measured") else None
+        phase_corr_full = master_fp.get("phase_corr_full") if master_fp.get("measured") else None
+        phase_corr_low = master_fp.get("phase_corr_low_150hz") if master_fp.get("measured") else None
+
         warnings: List[str] = []
+        repair_hints: List[Dict[str, Any]] = []
+
         if abs(measured_i - target_lufs) > 0.8:
             warnings.append(f"最终响度 {measured_i:.2f} LUFS 偏离目标 {target_lufs:.1f} LUFS")
+            repair_hints.append(
+                {
+                    "param_path": "mix.master.target_lufs",
+                    "action": "set",
+                    "suggested_delta": target_lufs,
+                    "bounds": [-16.0, -10.0],
+                    "reason": f"实测响度 {measured_i:.2f} LUFS 偏离目标 {target_lufs:.1f} LUFS，检查 master.mode='linear_true_peak'",
+                    "spans": [],
+                }
+            )
         if measured_tp > target_tp + 0.35:
             warnings.append(f"真实峰值 {measured_tp:.2f} dBTP 超过安全线 {target_tp:.1f} dBTP")
+            repair_hints.append(
+                {
+                    "param_path": "mix.master.target_tp",
+                    "action": "decrease",
+                    "suggested_delta": -0.3,
+                    "bounds": [-2.0, -1.0],
+                    "reason": f"真峰值 {measured_tp:.2f} dBTP 超限，适当下调目标真峰值余量",
+                    "spans": [],
+                }
+            )
+        if measured_psr_db is not None and measured_psr_db < min_psr_db:
+            warnings.append(
+                f"母带瞬态动态比 PSR 过低 ({measured_psr_db:.2f} dB < {min_psr_db:.1f} dB)，存在砖墙过压/发闷风险，建议降低胶水压缩或适当降低目标响度"
+            )
+            repair_hints.append(
+                {
+                    "param_path": "mix.master.glue_ratio",
+                    "action": "decrease",
+                    "suggested_delta": -0.3,
+                    "bounds": [1.2, 2.0],
+                    "reason": f"PSR={measured_psr_db:.2f} dB 偏低，减弱母带胶水压缩恢复瞬态冲击力",
+                    "spans": [],
+                }
+            )
+        if measured_lra > 0.0 and measured_lra < 2.2:
+            warnings.append(f"母带响度范围 LRA 过窄 ({measured_lra:.1f} LU < 2.2 LU)，动态被过度压扁")
+            repair_hints.append(
+                {
+                    "param_path": "mix.master.glue_comp_enabled",
+                    "action": "set",
+                    "suggested_delta": False,
+                    "bounds": [False, True],
+                    "reason": f"LRA={measured_lra:.1f} LU 过窄，关闭母带压缩恢复动态呼吸感",
+                    "spans": [],
+                }
+            )
+        if phase_corr_full is not None and phase_corr_full < min_phase_full:
+            warnings.append(
+                f"成品全频立体声相位相关性过低 ({phase_corr_full:.2f} < {min_phase_full:.2f})，存在严重反相抵消风险"
+            )
+            repair_hints.append(
+                {
+                    "param_path": "mix.vocal_chain[studio_reverb_send].width",
+                    "action": "decrease",
+                    "suggested_delta": -0.20,
+                    "bounds": [0.4, 1.0],
+                    "reason": f"立体声相位相关性 {phase_corr_full:.2f} 偏低，收敛混响/和声立体声展宽",
+                    "spans": [],
+                }
+            )
+        if phase_corr_low is not None and phase_corr_low < min_phase_low:
+            warnings.append(
+                f"成品 150Hz 以下低频相位相关性偏低 ({phase_corr_low:.2f} < {min_phase_low:.2f})，手机单声道播放可能低音发虚"
+            )
+            repair_hints.append(
+                {
+                    "param_path": "mix.vocal_chain[studio_reverb_send].hp_hz",
+                    "action": "increase",
+                    "suggested_delta": 100.0,
+                    "bounds": [200.0, 500.0],
+                    "reason": f"低频相位相关性 {phase_corr_low:.2f} 偏低，抬高混响/和声高通消除低频侧声道串扰",
+                    "spans": [],
+                }
+            )
         if sparse_contrast_delta is not None and sparse_contrast_delta < -3.0:
             warnings.append(
                 f"成品稀疏段相对副歌偏响 {abs(sparse_contrast_delta):.1f} dB（开头可能过冲/动态倒挂），"
                 f"建议检查母带是否为纯线性模式并收紧主歌电平"
             )
+            repair_hints.append(
+                {
+                    "param_path": "mix.section_overrides.sparse.vocal_eq_dynamics.output_gain_db",
+                    "action": "decrease",
+                    "suggested_delta": round(max(-3.5, sparse_contrast_delta * 0.6), 2),
+                    "bounds": [-6.0, 2.0],
+                    "reason": f"稀疏段相对副歌偏响 {abs(sparse_contrast_delta):.1f} dB，收紧稀疏主歌输出电平",
+                    "spans": [],
+                }
+            )
         if sparse_contrast_delta is not None and sparse_contrast_delta > 3.5:
             warnings.append(
                 f"成品稀疏段相对副歌偏弱 {sparse_contrast_delta:.1f} dB，建议适当抬升主歌电平或开启 section_vi_matcher"
+            )
+            repair_hints.append(
+                {
+                    "param_path": "mix.section_overrides.sparse.vocal_eq_dynamics.output_gain_db",
+                    "action": "increase",
+                    "suggested_delta": round(min(3.0, sparse_contrast_delta * 0.5), 2),
+                    "bounds": [-6.0, 4.0],
+                    "reason": f"稀疏段相对副歌偏弱 {sparse_contrast_delta:.1f} dB，适度抬升主歌电平",
+                    "spans": [],
+                }
             )
         if macro_drift_max_db is not None and macro_drift_max_db > 3.5:
             warnings.append(
                 f"成品 15s 滑窗宏观动态相对原曲最大漂移 {macro_drift_max_db:.2f} dB (>3.5dB)，"
                 f"疑似母带发生非预期动态压缩或分段音量失衡"
             )
+            repair_hints.append(
+                {
+                    "param_path": "mix.balance.vi_match_enabled",
+                    "action": "set",
+                    "suggested_delta": True,
+                    "bounds": [False, True],
+                    "reason": f"15s 宏观动态漂移 {macro_drift_max_db:.2f} dB，启用 K-weighted 分段 V/I 自动对齐",
+                    "spans": [],
+                }
+            )
         if reverb_wet_dry_db is not None and reverb_wet_dry_db > -6.5:
             warnings.append(
                 f"人声实测混响湿干比过高 ({reverb_wet_dry_db:+.2f} dB > -6.5dB)，存在明显混响失控/澡堂感，请降低 wet_level 或加强 ducking"
             )
+            repair_hints.append(
+                {
+                    "param_path": "mix.vocal_chain[studio_reverb_send].wet_level",
+                    "action": "decrease",
+                    "suggested_delta": -0.06,
+                    "bounds": [0.05, 0.35],
+                    "reason": f"实测混响湿干比 {reverb_wet_dry_db:+.2f} dB 过高，压低湿声发送量",
+                    "spans": [],
+                }
+            )
         elif reverb_wd_delta_vs_orig_db is not None and reverb_wd_delta_vs_orig_db > 2.5:
             warnings.append(
                 f"人声实测混响湿干比超出原曲 {reverb_wd_delta_vs_orig_db:+.2f} dB（当前 {reverb_wet_dry_db:+.2f} dB），建议降低 studio_reverb_send.wet_level"
+            )
+            repair_hints.append(
+                {
+                    "param_path": "mix.vocal_chain[studio_reverb_send].wet_level",
+                    "action": "decrease",
+                    "suggested_delta": -0.04,
+                    "bounds": [0.05, 0.35],
+                    "reason": f"混响湿干比超出原曲 {reverb_wd_delta_vs_orig_db:+.2f} dB",
+                    "spans": [],
+                }
             )
         if section_vi_delta_sparse_db is not None and abs(section_vi_delta_sparse_db) > 2.5:
             direction = "偏响" if section_vi_delta_sparse_db > 0 else "偏小/被埋"
             warnings.append(
                 f"稀疏段 K-weighted 人声/伴奏比相对原曲{direction} ({section_vi_delta_sparse_db:+.2f} dB)，建议调整主歌电平或启用 vi_match_enabled"
             )
+            repair_hints.append(
+                {
+                    "param_path": "mix.section_overrides.sparse.vocal_eq_dynamics.output_gain_db",
+                    "action": "decrease" if section_vi_delta_sparse_db > 0 else "increase",
+                    "suggested_delta": round(-section_vi_delta_sparse_db * 0.7, 2),
+                    "bounds": [-6.0, 4.0],
+                    "reason": f"稀疏段 V/I 偏差 {section_vi_delta_sparse_db:+.2f} dB",
+                    "spans": [],
+                }
+            )
         if section_vi_delta_dense_db is not None and abs(section_vi_delta_dense_db) > 2.5:
             direction = "偏响/贴图" if section_vi_delta_dense_db > 0 else "偏小/被伴奏淹没"
             warnings.append(
                 f"满编副歌段 K-weighted 人声/伴奏比相对原曲{direction} ({section_vi_delta_dense_db:+.2f} dB)，建议调整 vocal_gain_db 或启用 vi_match_enabled"
+            )
+            repair_hints.append(
+                {
+                    "param_path": "mix.balance.vocal_gain_db",
+                    "action": "decrease" if section_vi_delta_dense_db > 0 else "increase",
+                    "suggested_delta": round(-section_vi_delta_dense_db * 0.7, 2),
+                    "bounds": [-4.0, 4.0],
+                    "reason": f"满编段 V/I 偏差 {section_vi_delta_dense_db:+.2f} dB",
+                    "spans": [],
+                }
             )
         if ltas_tilt_delta_db is not None and abs(ltas_tilt_delta_db) > 4.0:
             direction = "偏亮/偏薄" if ltas_tilt_delta_db > 0 else "偏暗/偏闷"
             warnings.append(
                 f"成品相对原曲整体频谱倾斜度{direction} ({ltas_tilt_delta_db:+.2f} dB)，建议微调人声 warm_db / presence_db"
             )
+            repair_hints.append(
+                {
+                    "param_path": "mix.vocal_chain[vocal_eq_dynamics].presence_db",
+                    "action": "decrease" if ltas_tilt_delta_db > 0 else "increase",
+                    "suggested_delta": -1.5 if ltas_tilt_delta_db > 0 else 1.5,
+                    "bounds": [-4.0, 3.5],
+                    "reason": f"成品 LTAS 明暗倾斜差 {ltas_tilt_delta_db:+.2f} dB",
+                    "spans": [],
+                }
+            )
+        if post_dsp_sib_delta_db is not None and post_dsp_sib_delta_db > 4.5:
+            warnings.append(
+                f"混音后人声 6-9kHz 齿音尖峰仍高出原唱 {post_dsp_sib_delta_db:+.2f} dB，建议加强 dynamic_deesser 或减弱 air_db"
+            )
+            repair_hints.append(
+                {
+                    "param_path": "mix.vocal_chain[dynamic_deesser].max_reduction_db",
+                    "action": "decrease",
+                    "suggested_delta": -1.5,
+                    "bounds": [-7.0, -2.0],
+                    "reason": f"混音后二次复检齿音尖峰偏高 {post_dsp_sib_delta_db:+.2f} dB",
+                    "spans": [],
+                }
+            )
+        if masking_300_5000_db is not None and masking_300_5000_db < -6.5:
+            warnings.append(
+                f"300-5000Hz 中频人声相对伴奏过低 ({masking_300_5000_db:+.2f} dB < -6.5 dB)，人声存在被伴奏淹没风险"
+            )
+            repair_hints.append(
+                {
+                    "param_path": "mix.balance.max_duck_db",
+                    "action": "increase",
+                    "suggested_delta": 0.8,
+                    "bounds": [1.5, 3.8],
+                    "reason": f"中频残余掩蔽比 {masking_300_5000_db:+.2f} dB，加深 M/S 动态挖槽让位",
+                    "spans": [],
+                }
+            )
 
         return {
             "passed": len(warnings) == 0,
             "warnings": warnings,
+            "repair_hints": repair_hints,
             "metrics": {
                 "measured_lufs": round(measured_i, 2),
                 "measured_true_peak_dbtp": round(measured_tp, 2),
                 "measured_lra": round(measured_lra, 2),
+                "measured_psr_db": measured_psr_db,
+                "phase_corr_full": phase_corr_full,
+                "phase_corr_low_150hz": phase_corr_low,
                 "sparse_to_dense_contrast_delta_db": sparse_contrast_delta,
                 "macro_dynamic_drift_max_db": macro_drift_max_db,
                 "reverb_wet_dry_db": reverb_wet_dry_db,
@@ -329,5 +563,8 @@ class MixReferenceAuditor(AuditorPlugin):
                 "section_vi_delta_dense_db": section_vi_delta_dense_db,
                 "ltas_tilt_delta_db": ltas_tilt_delta_db,
                 "vocal_inst_masking_300_5000_db": masking_300_5000_db,
+                "masking_measured_post_carve": masking_used_carved,
+                "post_dsp_sibilance_crest_db": post_dsp_sib_crest_db,
+                "post_dsp_sibilance_delta_db": post_dsp_sib_delta_db,
             },
         }

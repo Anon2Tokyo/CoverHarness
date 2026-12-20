@@ -110,20 +110,42 @@ class VocalRoughnessAuditor(AuditorPlugin):
                 bad_spans.append(item)
 
         warnings: List[str] = []
+        repair_hints: List[Dict[str, Any]] = []
         if ratio > max_flat_ratio:
             warnings.append(
                 f"转换干声 1-5kHz 颗粒/干涩度偏高 (平坦度比值 {ratio:.2f}x > {max_flat_ratio:.2f}x)，"
                 f"建议在 mix.vocal_chain 中启用 tube_warmth (mix=0.25~0.35) 或关闭前级硬门限"
+            )
+            repair_hints.append(
+                {
+                    "param_path": "mix.vocal_chain[tube_warmth].mix",
+                    "action": "increase",
+                    "suggested_delta": 0.10,
+                    "bounds": [0.15, 0.38],
+                    "reason": f"1-5kHz 频谱平坦度比值 {ratio:.2f}x 偏高，增加电子管温润染色平滑声码器颗粒感",
+                    "spans": [],
+                }
             )
         if bad_spans:
             warnings.append(
                 f"滑窗检测到 {len(bad_spans)} 处局部干涩/电音坏点（如 {bad_spans[0]['start_sec']}s~"
                 f"{bad_spans[0]['end_sec']}s, ratio={bad_spans[0]['flatness_ratio']:.2f}x），可针对该区间局部重跑或切引擎"
             )
+            repair_hints.append(
+                {
+                    "param_path": "convert.span_overrides",
+                    "action": "add_span_patch",
+                    "suggested_delta": {"f0_method": "crepe", "index_rate": 0.22},
+                    "bounds": [0.15, 0.35],
+                    "reason": f"定位到 {len(bad_spans)} 处局部声码器干涩坏点，建议通过 convert.span_overrides 局部重跑或切换 seed_vc",
+                    "spans": [{"start_sec": b["start_sec"], "end_sec": b["end_sec"]} for b in bad_spans[:5]],
+                }
+            )
 
         return {
             "passed": len(warnings) == 0,
             "warnings": warnings,
+            "repair_hints": repair_hints,
             "metrics": {
                 "source_midhigh_flatness": round(src_flat, 5),
                 "converted_midhigh_flatness": round(conv_flat, 5),

@@ -142,30 +142,72 @@ class VocalArtifactAuditor(AuditorPlugin):
         sib_delta_db = round(conv_sib_crest - src_sib_crest, 2) if src_sib_crest > -80.0 else 0.0
 
         warnings: List[str] = []
+        repair_hints: List[Dict[str, Any]] = []
         if harsh_delta > max_harsh_delta:
             warnings.append(
                 f"干声 2.5-6.5kHz 存在感/刺耳区偏高 {harsh_delta:+.2f} dB (阈值 <= {max_harsh_delta:+.1f} dB)，"
                 f"建议在 mix.vocal_eq_dynamics 中削减 presence_db 或降低 RVC index_rate"
             )
+            repair_hints.append(
+                {
+                    "param_path": "mix.vocal_chain[vocal_eq_dynamics].presence_db",
+                    "action": "decrease",
+                    "suggested_delta": round(max(-3.0, -(harsh_delta - max_harsh_delta + 0.8)), 2),
+                    "bounds": [-4.0, 2.0],
+                    "reason": f"2.5-6.5kHz 刺耳偏移 {harsh_delta:+.2f} dB > {max_harsh_delta:+.1f} dB",
+                    "spans": [],
+                }
+            )
         if warmth_delta < -3.0:
             warnings.append(
                 f"干声 150-350Hz 中低频暖度偏薄 {warmth_delta:+.2f} dB，建议在 mix 中适当提升 warm_db (+1.0~+2.5 dB)"
+            )
+            repair_hints.append(
+                {
+                    "param_path": "mix.vocal_chain[vocal_eq_dynamics].warm_db",
+                    "action": "increase",
+                    "suggested_delta": round(min(2.5, abs(warmth_delta) * 0.45), 2),
+                    "bounds": [-2.0, 3.5],
+                    "reason": f"150-350Hz 暖度偏薄 {warmth_delta:+.2f} dB",
+                    "spans": [],
+                }
             )
         if sil_leak_rms_db > max_sil_rms_db:
             warnings.append(
                 f"原唱静音段残留杂音/拖音 RMS={sil_leak_rms_db:.1f} dBFS (阈值 <= {max_sil_rms_db:.1f} dBFS)，"
                 f"建议收紧 gate_close_threshold 或降低 rms_mix_rate"
             )
+            repair_hints.append(
+                {
+                    "param_path": "mix.vocal_chain[source_soft_gate].enabled",
+                    "action": "set",
+                    "suggested_delta": True,
+                    "bounds": [False, True],
+                    "reason": f"静音段残留 RMS={sil_leak_rms_db:.1f} dBFS，确保启用 source_soft_gate 清理气尾底噪",
+                    "spans": [],
+                }
+            )
         if sib_delta_db > max_sib_delta:
             warnings.append(
                 f"干声 6-9kHz 齿音瞬态尖峰偏高 {sib_delta_db:+.2f} dB (主峰约 {conv_sib_peak_hz:.0f} Hz)，"
                 f"建议启用 dynamic_deesser (center_hz='auto', max_reduction_db=-4.0)"
+            )
+            repair_hints.append(
+                {
+                    "param_path": "mix.vocal_chain[dynamic_deesser].center_hz",
+                    "action": "set",
+                    "suggested_delta": round(conv_sib_peak_hz, 0),
+                    "bounds": [5800.0, 9200.0],
+                    "reason": f"6-9kHz 齿音尖峰偏高 {sib_delta_db:+.2f} dB，锁定主峰 {conv_sib_peak_hz:.0f} Hz 启用 dynamic_deesser",
+                    "spans": [],
+                }
             )
 
         passed = len(warnings) == 0
         return {
             "passed": passed,
             "warnings": warnings,
+            "repair_hints": repair_hints,
             "metrics": {
                 "harsh_2500_6500_delta_db": harsh_delta,
                 "warmth_150_350_delta_db": warmth_delta,

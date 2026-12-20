@@ -1110,6 +1110,90 @@ def test_m4_studio_dsp_upgrades(tmp_path: Path):
     assert e1_l > e1_r * 5.0 and e2_r > e2_l * 5.0, f"PingPong 应交替回弹: tap1 L/R={e1_l:.4f}/{e1_r:.4f}, tap2 L/R={e2_l:.4f}/{e2_r:.4f}"
 
 
+def test_m5_master_guardrails_neural_auditors_and_repair_hints(tmp_path: Path):
+    from coverharness.env import resolve_ffmpeg
+
+    sr = 44100
+    ffmpeg_bin, ffprobe_bin = resolve_ffmpeg()
+    ctx = JobContext(job_dir=tmp_path, ffmpeg_bin=ffmpeg_bin, ffprobe_bin=ffprobe_bin)
+
+    # 1. 新注册的神经质检插件可发现且未安装依赖时优雅跳过
+    assert {"singmos_auditor", "audiobox_mix_auditor"}.issubset(set(AUDITORS.names()))
+
+    dur = 3.0
+    t = np.linspace(0.0, dur, int(sr * dur), endpoint=False, dtype=np.float32)
+    voc = (0.25 * np.sin(2.0 * np.pi * 440.0 * t)).astype(np.float32)
+    voc_wav = tmp_path / "m5_voc.wav"
+    sf.write(str(voc_wav), voc, sr, subtype="FLOAT")
+
+    # 2. SingMosAuditor (注入 Mock 打分与 Mock ASR 验证告警 + MixCritic repair_hints)
+    sm_low = AUDITORS.create("singmos_auditor").audit(
+        ctx,
+        {"converted_wav": voc_wav, "source_wav": voc_wav},
+        {
+            "min_singmos": 3.5,
+            "check_asr": True,
+            "max_asr_cer": 0.25,
+            "_score_fn": lambda _y, _sr: 2.95,
+            "_asr_fn": lambda p: "春风吹过江南岸" if p == voc_wav else "春风吹过江南岸",
+        },
+    )
+    assert sm_low["passed"] is False
+    assert sm_low["metrics"]["singmos_pro_score"] == 2.95
+    assert any(h["param_path"] == "convert.params.index_rate" for h in sm_low["repair_hints"])
+
+    # 验证 ASR CER 捕获吃字
+    voc_alt = tmp_path / "m5_voc_alt.wav"
+    sf.write(str(voc_alt), voc, sr, subtype="FLOAT")
+    sm_cer = AUDITORS.create("singmos_auditor").audit(
+        ctx,
+        {"converted_wav": voc_alt, "source_wav": voc_wav},
+        {
+            "min_singmos": 3.0,
+            "check_asr": True,
+            "max_asr_cer": 0.25,
+            "_score_fn": lambda _y, _sr: 4.1,
+            "_asr_fn": lambda p: "春风吹过江南岸" if p == voc_wav else "春吹江南",
+        },
+    )
+    assert sm_cer["passed"] is False and sm_cer["metrics"]["asr_cer_vs_source"] > 0.25
+    assert any(h["param_path"] == "convert.params.protect" for h in sm_cer["repair_hints"])
+
+    # 3. AudioboxMixAuditor (注入 Mock PQ/CE 评分验证差值告警与 repair_hints)
+    orig_wav = tmp_path / "01_input.wav"
+    mix_wav = tmp_path / "m5_mix.wav"
+    # 构造反相低频 (L = +bass, R = -bass) + 极低 PSR 的砖墙方波感测试 MixReferenceAuditor 护栏
+    anti_l = (0.45 * np.sin(2.0 * np.pi * 100.0 * t)).astype(np.float32)
+    anti_r = (-0.45 * np.sin(2.0 * np.pi * 100.0 * t)).astype(np.float32)
+    sf.write(str(orig_wav), np.stack([anti_l, anti_l], axis=1), sr, subtype="FLOAT")
+    sf.write(str(mix_wav), np.stack([anti_l, anti_r], axis=1), sr, subtype="FLOAT")
+
+    ab = AUDITORS.create("audiobox_mix_auditor").audit(
+        ctx,
+        {"mix_path": mix_wav, "eval_wav": mix_wav},
+        {
+            "max_pq_drop": 0.5,
+            "_predict_fn": lambda p: {"PQ": 6.2, "CE": 6.4} if p == mix_wav else {"PQ": 7.5, "CE": 7.4},
+        },
+    )
+    assert ab["passed"] is False
+    assert ab["metrics"]["pq_delta_vs_orig"] == -1.3
+    assert len(ab["repair_hints"]) >= 2
+
+    # 4. MixReferenceAuditor: 抓出反相低频 (<150Hz phase_corr < 0.70) 与低 PSR 砖墙风险，并输出结构化 repair_hints
+    mref = AUDITORS.create("mix_reference_auditor").audit(
+        ctx,
+        {"mix_path": mix_wav, "eval_wav": mix_wav},
+        {"target_lufs": -14.0, "target_tp": -1.0},
+    )
+    assert mref["passed"] is False
+    assert mref["metrics"]["phase_corr_low_150hz"] < 0.0
+    assert mref["metrics"]["measured_psr_db"] is not None
+    assert len(mref["repair_hints"]) >= 1
+    assert any("hp_hz" in h["param_path"] or "width" in h["param_path"] for h in mref["repair_hints"])
+
+
+
 
 
 

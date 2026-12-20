@@ -153,24 +153,56 @@ class PitchF0Auditor(AuditorPlugin):
         severe_drift_spans = _collect_spans(severe_mask, "severe_pitch_drift")
 
         warnings: List[str] = []
+        repair_hints: List[Dict[str, Any]] = []
         if octave_jump_spans:
             warnings.append(
                 f"检测到 {len(octave_jump_spans)} 处疑似八度跳变/劈音区间（如 {octave_jump_spans[0]['start_sec']}s~"
                 f"{octave_jump_spans[0]['end_sec']}s），建议对局部段落调整 f0_method 或切换转换引擎"
+            )
+            repair_hints.append(
+                {
+                    "param_path": "convert.span_overrides",
+                    "action": "add_span_patch",
+                    "suggested_delta": {"f0_method": "crepe", "index_rate": 0.25},
+                    "bounds": [0.15, 0.45],
+                    "reason": f"检测到 {len(octave_jump_spans)} 处八度跳变区间，建议用 convert.span_overrides 局部切换 f0_method 或引擎",
+                    "spans": [{"start_sec": s["start_sec"], "end_sec": s["end_sec"]} for s in octave_jump_spans[:5]],
+                }
             )
         if off_pitch_pct > max_off_pitch_pct:
             warnings.append(
                 f"跑调帧占比 {off_pitch_pct:.1f}% 超过阈值 {max_off_pitch_pct:.1f}% (|误差| > {off_pitch_cents:.0f} cents)，"
                 f"建议检查移调 Key 是否超出角色舒适音域"
             )
+            repair_hints.append(
+                {
+                    "param_path": "convert.pitch",
+                    "action": "review_key_alignment",
+                    "suggested_delta": 0,
+                    "bounds": [-12, 12],
+                    "reason": f"跑调帧占比 {off_pitch_pct:.1f}% 偏高，核对 song_profile.pitch_profile.low_register_relief_pitch",
+                    "spans": [{"start_sec": s["start_sec"], "end_sec": s["end_sec"]} for s in severe_drift_spans[:5]],
+                }
+            )
         if rmse_cents > max_rmse_cents and not octave_jump_spans:
             warnings.append(
                 f"全曲 F0 音分 RMSE={rmse_cents:.1f} cents 偏高 (阈值 <= {max_rmse_cents:.1f} cents)"
+            )
+            repair_hints.append(
+                {
+                    "param_path": "convert.params.f0_method",
+                    "action": "set",
+                    "suggested_delta": "rmvpe",
+                    "bounds": ["rmvpe", "crepe", "swiftf0"],
+                    "reason": f"全曲 F0 RMSE={rmse_cents:.1f} cents 偏高，建议核对音高提取后端",
+                    "spans": [],
+                }
             )
 
         return {
             "passed": len(warnings) == 0,
             "warnings": warnings,
+            "repair_hints": repair_hints,
             "metrics": {
                 "f0_backend": f0_backend,
                 "target_pitch_semitones": pitch_semi,

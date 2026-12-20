@@ -230,6 +230,7 @@ def _run_vocal_audits(
     reports: Dict[str, Any] = {}
     all_passed = True
     all_warnings: List[str] = []
+    all_hints: List[Dict[str, Any]] = []
     for name in auditor_names:
         auditor = AUDITORS.create(name)
         rep = auditor.audit(
@@ -246,8 +247,9 @@ def _run_vocal_audits(
         if not rep.get("passed", True):
             all_passed = False
         all_warnings.extend(rep.get("warnings", []))
+        all_hints.extend(rep.get("repair_hints", []))
 
-    summary = {"passed": all_passed, "warnings": all_warnings, "reports": reports}
+    summary = {"passed": all_passed, "warnings": all_warnings, "repair_hints": all_hints, "reports": reports}
     ctx.vocal_audit_path.write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
     return summary
 
@@ -621,6 +623,7 @@ def cmd_mix(args: argparse.Namespace) -> None:
     reports: Dict[str, Any] = {}
     all_passed = True
     all_warnings: List[str] = []
+    all_hints: List[Dict[str, Any]] = []
     for name in auditor_names:
         auditor = AUDITORS.create(name)
         rep = auditor.audit(
@@ -631,6 +634,7 @@ def cmd_mix(args: argparse.Namespace) -> None:
                 "vocal_wav": state.get("vocal_wav"),
                 "dry_vocal_wav": state.get("dry_vocal_wav"),
                 "inst_wav": state.get("inst_wav"),
+                "carved_inst_wav": state.get("carved_inst_wav"),
                 "vocal_gain_db": float(balance_cfg.get("vocal_gain_db", 0.0)),
                 "inst_gain_db": float(balance_cfg.get("inst_gain_db", 0.0)),
             },
@@ -640,12 +644,14 @@ def cmd_mix(args: argparse.Namespace) -> None:
         if not rep.get("passed", True):
             all_passed = False
         all_warnings.extend(rep.get("warnings", []))
+        all_hints.extend(rep.get("repair_hints", []))
 
     summary = {
         "passed": all_passed,
         "output_mp3": str(output_mp3),
         "output_flac": str(output_flac) if output_flac else None,
         "warnings": all_warnings,
+        "repair_hints": all_hints,
         "reports": reports,
     }
     ctx.mix_audit_path.write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")

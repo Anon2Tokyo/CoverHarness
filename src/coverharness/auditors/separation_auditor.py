@@ -223,9 +223,20 @@ class SeparationAuditor(AuditorPlugin):
                     bleed_measured = True
 
         warnings: List[str] = []
+        repair_hints: List[Dict[str, Any]] = []
         if src_q.get("is_low_bitrate_suspect"):
             warnings.append(
                 f"输入音源有效高频截止约 {src_q['effective_cutoff_hz']:.0f} Hz（疑似低码率二压音频），建议尽量换用无损/高码率音源"
+            )
+            repair_hints.append(
+                {
+                    "param_path": "prep.source",
+                    "action": "replace_source",
+                    "suggested_delta": "lossless_or_320k",
+                    "bounds": [],
+                    "reason": f"音源有效截止频率仅 {src_q['effective_cutoff_hz']:.0f} Hz",
+                    "spans": [],
+                }
             )
         if src_q.get("measured") and float(src_q.get("clipped_pct", 0.0)) > max_clipped_pct:
             warnings.append(
@@ -235,6 +246,16 @@ class SeparationAuditor(AuditorPlugin):
             warnings.append(
                 f"伴奏轨 350-3500Hz 与主唱同相残留相关性偏高 ({bleed_corr:.3f} > {max_bleed_corr:.2f})，"
                 f"升调后可能出现原唱幽灵声，建议做二遍 Debleed 或检查分离模型"
+            )
+            repair_hints.append(
+                {
+                    "param_path": "prep.debleed_inst",
+                    "action": "set",
+                    "suggested_delta": True,
+                    "bounds": [False, True],
+                    "reason": f"伴奏原唱中频残留相关性 {bleed_corr:.3f} > {max_bleed_corr:.2f}，建议重跑 prep --debleed-inst",
+                    "spans": [],
+                }
             )
 
         lead_wav = Path(targets.get("lead_vocal_wav", ctx.vocals_wav))
@@ -247,10 +268,21 @@ class SeparationAuditor(AuditorPlugin):
                 f"检测到 {len(solo_backing_spans)} 处疑似独唱/说唱段落被误分入和声轨（总计 {solo_backing_total_sec:.1f}s，如 {preview}），"
                 f"请启用 solo_backing_rescue 或检查 Karaoke 分离结果"
             )
+            repair_hints.append(
+                {
+                    "param_path": "prep.rescue_solo_backing",
+                    "action": "set",
+                    "suggested_delta": True,
+                    "bounds": [False, True],
+                    "reason": f"检测到 {solo_backing_total_sec:.1f}s 疑似独唱误入和声轨",
+                    "spans": [{"start_sec": s["start_sec"], "end_sec": s["end_sec"]} for s in solo_backing_spans[:5]],
+                }
+            )
 
         return {
             "passed": len(warnings) == 0,
             "warnings": warnings,
+            "repair_hints": repair_hints,
             "metrics": {
                 "source_quality": src_q,
                 "bleed_measured": bleed_measured,
