@@ -14,6 +14,7 @@ from ..registry import ANALYZERS
 from .features import (
     analyze_erb_masking,
     analyze_master_fingerprint,
+    analyze_phrase_routing,
     analyze_sibilance_and_breath,
     analyze_vocal_effort,
     estimate_key_scale,
@@ -461,6 +462,17 @@ class AcousticProfilerAnalyzer(AnalyzerPlugin):
             "by_section": effort_by_section,
         }
 
+        # 逐句「F0 × H1-H2」双维参考干声路由图（用于 Seed-VC auto_ref_routing 与 AI 精细调参）
+        phrase_routing_map = analyze_phrase_routing(
+            voc_m,
+            sr,
+            f0_hz=f0,
+            voiced_mask=voiced,
+            f0_frame_sec=f0_frame_sec,
+            target_pitch=eff_pitch,
+            character_profile=character_profile,
+        )
+
         # 全曲齿音中心频点与气口分布画像
         sibilance_breath_profile = analyze_sibilance_and_breath(voc_m, sr, voiced_mask=voiced)
 
@@ -556,6 +568,7 @@ class AcousticProfilerAnalyzer(AnalyzerPlugin):
             "stereo_profile": stereo_profile,
             "masking_profile": masking_profile,
             "effort_profile": effort_profile,
+            "phrase_routing_map": phrase_routing_map,
             "sibilance_breath_profile": sibilance_breath_profile,
             "reverb_profile": reverb_profile,
             "spectral_profile": spectral_profile,

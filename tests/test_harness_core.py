@@ -1193,6 +1193,104 @@ def test_m5_master_guardrails_neural_auditors_and_repair_hints(tmp_path: Path):
     assert any("hp_hz" in h["param_path"] or "width" in h["param_path"] for h in mref["repair_hints"])
 
 
+def test_m6_dual_axis_phrase_routing_and_seedvc_envelope_regression(tmp_path: Path):
+    from coverharness.analyzers.features import analyze_phrase_routing, match_ref_for_acoustic_features
+    from coverharness.converters.seed_vc import _apply_envelope_and_gate, _resolve_phrase_routing_spans
+
+    # 1. 双维匹配测试：高音实声 -> belt，高音气声假声 -> 绝不误切 belt（选 soft），低音轻唱 -> soft
+    refs_profile = {
+        "soft": {
+            "file": "ref_soft.wav",
+            "f0_p50_hz": 260.0,
+            "f0_p90_hz": 310.0,
+            "effort": {"measured": True, "h1_h2_db": 15.5, "spectral_tilt_db_per_oct": -7.5},
+        },
+        "mid": {
+            "file": "ref_mid.wav",
+            "f0_p50_hz": 350.0,
+            "f0_p90_hz": 430.0,
+            "effort": {"measured": True, "h1_h2_db": 2.0, "spectral_tilt_db_per_oct": -4.8},
+        },
+        "belt": {
+            "file": "ref_belt.wav",
+            "f0_p50_hz": 440.0,
+            "f0_p90_hz": 560.0,
+            "effort": {"measured": True, "h1_h2_db": -2.0, "spectral_tilt_db_per_oct": -2.8},
+        },
+    }
+    m_soft = match_ref_for_acoustic_features(265.0, 305.0, 14.5, -7.0, refs_profile)
+    m_belt = match_ref_for_acoustic_features(480.0, 620.0, -3.5, -2.5, refs_profile)
+    m_falsetto = match_ref_for_acoustic_features(520.0, 610.0, 15.0, -8.0, refs_profile)
+    assert m_soft["ref_key"] == "soft", f"低音轻唱应匹配 soft，实测 {m_soft}"
+    assert m_belt["ref_key"] == "belt", f"高音强闭合爆发应匹配 belt，实测 {m_belt}"
+    assert m_falsetto["ref_key"] == "soft", f"高音气声假声不得误切 belt，实测 {m_falsetto}"
+
+    # 2. 乐句切分与逐句双维路由（合成 2 句：前句低音气声 + 静音谷 + 后句高音强谐波爆发）
+    sr = 44100
+    dur = 7.0
+    n = int(sr * dur)
+    t = np.linspace(0.0, dur, n, endpoint=False, dtype=np.float32)
+    voc = np.zeros(n, dtype=np.float32)
+    # 0.2~2.8s 低音纯基频气声（高 H1-H2）
+    s0, e0 = int(0.2 * sr), int(2.8 * sr)
+    voc[s0:e0] = (0.14 * np.sin(2.0 * np.pi * 260.0 * t[s0:e0]) + 0.015 * np.sin(2.0 * np.pi * 520.0 * t[s0:e0])).astype(np.float32)
+    # 3.8~6.6s 高音强谐波爆发（低 H1-H2）
+    s1, e1 = int(3.8 * sr), int(6.6 * sr)
+    voc[s1:e1] = (
+        0.15 * np.sin(2.0 * np.pi * 460.0 * t[s1:e1])
+        + 0.22 * np.sin(2.0 * np.pi * 920.0 * t[s1:e1])
+        + 0.16 * np.sin(2.0 * np.pi * 1380.0 * t[s1:e1])
+        + 0.12 * np.sin(2.0 * np.pi * 1840.0 * t[s1:e1])
+    ).astype(np.float32)
+
+    f0_frame_sec = 512.0 / 22050.0
+    n_f0 = int(dur / f0_frame_sec)
+    f0 = np.zeros(n_f0, dtype=np.float32)
+    voiced = np.zeros(n_f0, dtype=bool)
+    f0[int(0.2 / f0_frame_sec) : int(2.8 / f0_frame_sec)] = 260.0
+    voiced[int(0.2 / f0_frame_sec) : int(2.8 / f0_frame_sec)] = True
+    f0[int(3.8 / f0_frame_sec) : int(6.6 / f0_frame_sec)] = 460.0
+    voiced[int(3.8 / f0_frame_sec) : int(6.6 / f0_frame_sec)] = True
+
+    char_prof = {"character": "test_m6", "acoustic_profile": {"measured": True, "refs_profile": refs_profile}}
+    prm = analyze_phrase_routing(voc, sr, f0, voiced, f0_frame_sec, target_pitch=0, character_profile=char_prof)
+    assert prm["measured"] is True and prm["phrase_count"] == 2
+    assert prm["phrases"][0]["recommended_ref_key"] == "soft"
+    assert prm["phrases"][1]["recommended_ref_key"] == "belt"
+
+    # 验证 _resolve_phrase_routing_spans 无缝覆盖 [0.0, dur]
+    src_p = tmp_path / "m6_voc.wav"
+    sf.write(str(src_p), voc, sr, subtype="FLOAT")
+    ctx = JobContext(job_dir=tmp_path, ffmpeg_bin="ffmpeg", ffprobe_bin="ffprobe")
+    ctx.song_profile_path.write_text(json.dumps({"phrase_routing_map": prm}), encoding="utf-8")
+    spans = _resolve_phrase_routing_spans(ctx, src_p, char_prof, pitch=0)
+    assert len(spans) == 2
+    assert spans[0]["start_sec"] == 0.0 and abs(spans[-1]["end_sec"] - dur) < 0.05
+    assert spans[0]["type"] == "soft" and spans[1]["type"] == "belt"
+
+    # 3. 回归测试 (6f7bff0): Seed-VC 局部段落零填充时 _apply_envelope_and_gate 不得把有效段落静音归零
+    conv_partial = np.zeros(n, dtype=np.float32)
+    conv_partial[s0:e0] = voc[s0:e0]  # 仅前 2.6s 有音频，后 4.4s 零填充（比有效段更长）
+    conv_p = tmp_path / "m6_conv_partial.wav"
+    sf.write(str(conv_p), conv_partial, sr, subtype="FLOAT")
+    _apply_envelope_and_gate(
+        conv_p,
+        src_p,
+        {
+            "rms_mix_rate": 0.25,
+            "gate_open_threshold": 0.008,
+            "gate_close_threshold": 0.004,
+            "gate_pre_hold_ms": 30.0,
+            "gate_post_hold_ms": 100.0,
+            "gate_fade_ms": 25.0,
+        },
+    )
+    after, _ = sf.read(str(conv_p), dtype="float32")
+    rms_active = float(np.sqrt(np.mean(after[s0 + sr // 4 : e0 - sr // 4] ** 2)))
+    assert rms_active > 0.04, f"局部段落不应被零填充中位数归零，实测 RMS={rms_active}"
+
+
+
 
 
 

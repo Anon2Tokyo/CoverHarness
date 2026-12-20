@@ -172,26 +172,35 @@ def cmd_analyze(args: argparse.Namespace) -> None:
             )
         refs_prof = char_ap.get("refs_profile") or {}
         by_sec_eff = (merged.get("effort_profile") or {}).get("by_section") or {}
+        sec_pitches = merged.get("section_pitch_profiles") or []
         if isinstance(refs_prof, dict) and refs_prof and by_sec_eff:
+            from .analyzers.features import match_ref_for_acoustic_features
+
             rec_refs: Dict[str, str] = {}
             for stype, seff in by_sec_eff.items():
                 if not isinstance(seff, dict) or not seff.get("measured"):
                     continue
-                s_tilt = float(seff.get("spectral_tilt_db_per_oct", -9.0))
-                best_k = None
-                best_dist = float("inf")
-                for rk, rp in refs_prof.items():
-                    re = rp.get("effort") or {}
-                    if not re.get("measured"):
-                        continue
-                    dist = abs(float(re.get("spectral_tilt_db_per_oct", -9.0)) - s_tilt)
-                    if re.get("effort_label") == seff.get("effort_label"):
-                        dist -= 1.5
-                    if dist < best_dist:
-                        best_dist = dist
-                        best_k = rk
-                if best_k:
-                    rec_refs[stype] = best_k
+                p50_list = [
+                    float(sp["projected_p10_hz"] + sp["projected_p90_hz"]) * 0.5
+                    for sp in sec_pitches
+                    if sp.get("type") == stype and sp.get("projected_p10_hz") and sp.get("projected_p90_hz")
+                ]
+                p90_list = [
+                    float(sp["projected_p90_hz"])
+                    for sp in sec_pitches
+                    if sp.get("type") == stype and sp.get("projected_p90_hz")
+                ]
+                sec_p50 = sum(p50_list) / len(p50_list) if p50_list else 0.0
+                sec_p90 = max(p90_list) if p90_list else 0.0
+                m = match_ref_for_acoustic_features(
+                    target_f0_p50_hz=sec_p50,
+                    target_f0_p90_hz=sec_p90,
+                    h1_h2_db=float(seff.get("h1_h2_db", 3.0)),
+                    spectral_tilt_db_per_oct=float(seff.get("spectral_tilt_db_per_oct", -6.0)),
+                    refs_profile=refs_prof,
+                )
+                if m.get("ref_key"):
+                    rec_refs[stype] = str(m["ref_key"])
             if rec_refs:
                 delta_info["recommended_ref_by_section"] = rec_refs
         if delta_info:

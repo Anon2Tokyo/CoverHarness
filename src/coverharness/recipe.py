@@ -82,6 +82,7 @@ def build_recipe_template(character: str, engine: str = "rvc_v2") -> Dict[str, A
     if engine == "seed_vc":
         convert_params: Dict[str, Any] = {
             "ref_key": "default",
+            "auto_ref_routing": False,
             "max_ref_sec": 10.0,
             "diffusion_steps": 40,
             "cfg_rate": 0.65,

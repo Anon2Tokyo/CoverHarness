@@ -342,11 +342,114 @@ def _run_seedvc_batch(
     return out_wav
 
 
+def _resolve_phrase_routing_spans(
+    ctx: JobContext,
+    source_wav: Path,
+    character_profile: Dict[str, Any],
+    pitch: int,
+    allowed_ref_keys: Optional[List[str]] = None,
+) -> List[Dict[str, Any]]:
+    """
+    获取逐句「F0 × H1-H2」双维参考路由分段（可直接复用 song_profile.json，按当前 pitch 实时重算匹配）。
+    返回覆盖整首歌曲的有序区间列表：[{"type": ref_key, "start_sec": ..., "end_sec": ...}, ...]
+    """
+    import json
+    import soundfile as sf
+
+    from ..analyzers.features import analyze_phrase_routing, match_ref_for_acoustic_features
+    from ..f0 import extract_f0_contour
+
+    char_ap = (character_profile or {}).get("acoustic_profile") or {}
+    refs_prof = char_ap.get("refs_profile") if isinstance(char_ap, dict) else None
+    if not isinstance(refs_prof, dict) or not refs_prof:
+        return []
+
+    src_info = sf.info(str(source_wav))
+    total_dur = src_info.frames / float(src_info.samplerate) if src_info.samplerate > 0 else 0.0
+    if total_dur <= 0:
+        return []
+
+    phrases: List[Dict[str, Any]] = []
+    if ctx.song_profile_path.is_file():
+        try:
+            prof = json.loads(ctx.song_profile_path.read_text(encoding="utf-8-sig"))
+            prm = prof.get("phrase_routing_map") or {}
+            if isinstance(prm, dict) and prm.get("phrases"):
+                phrases = list(prm["phrases"])
+        except Exception:
+            phrases = []
+
+    if not phrases:
+        import librosa
+        import numpy as np
+
+        y, sr = sf.read(str(source_wav), dtype="float32")
+        ym = y.mean(axis=1).astype(np.float32) if y.ndim > 1 else y.astype(np.float32)
+        y22 = librosa.resample(ym, orig_sr=sr, target_sr=22050) if sr != 22050 else ym
+        rms22 = librosa.feature.rms(y=y22, frame_length=2048, hop_length=512)[0]
+        f0, _conf, _be = extract_f0_contour(ym, sr=sr, fmin=70.0, fmax=1100.0, hop_length=512, target_sr=22050)
+        n = min(len(rms22), len(f0))
+        rms22, f0 = rms22[:n], f0[:n]
+        rth = max(float(np.percentile(rms22, 90)) * 0.12, 0.008) if n > 0 else 0.008
+        voiced = (rms22 >= rth) & np.isfinite(f0) & (f0 >= 75.0) & (f0 <= 1050.0)
+        prm = analyze_phrase_routing(
+            ym,
+            sr,
+            f0_hz=f0,
+            voiced_mask=voiced,
+            f0_frame_sec=512.0 / 22050.0,
+            target_pitch=pitch,
+            character_profile=character_profile,
+        )
+        phrases = list(prm.get("phrases") or [])
+
+    if not phrases:
+        return []
+
+    # 按当前 recipe 实际 pitch 重新计算每句最佳 ref_key（确保手动改 Key 后路由依然精准）
+    scale_p = 2.0 ** (float(pitch) / 12.0)
+    routed: List[Dict[str, Any]] = []
+    for p in phrases:
+        s0 = max(0.0, float(p["start_sec"]))
+        e0 = min(total_dur, float(p["end_sec"]))
+        if e0 <= s0:
+            continue
+        src_p50 = float(p.get("src_f0_p50_hz") or 0.0)
+        src_p90 = float(p.get("src_f0_p90_hz") or 0.0)
+        h12 = float(p.get("h1_h2_db", 3.0))
+        tilt = float(p.get("spectral_tilt_db_per_oct", -6.0))
+        m = match_ref_for_acoustic_features(
+            target_f0_p50_hz=src_p50 * scale_p,
+            target_f0_p90_hz=src_p90 * scale_p,
+            h1_h2_db=h12,
+            spectral_tilt_db_per_oct=tilt,
+            refs_profile=refs_prof,
+            allowed_keys=allowed_ref_keys,
+        )
+        rk = str(m["ref_key"])
+        if routed and routed[-1]["type"] == rk:
+            routed[-1]["end_sec"] = e0
+        else:
+            routed.append({"type": rk, "start_sec": s0, "end_sec": e0})
+
+    if not routed:
+        return []
+
+    # 将相邻区间的中点自然扩展拼接，覆盖前奏/间奏/尾奏静音谷，确保不裁剪任何气口与句尾
+    routed[0]["start_sec"] = 0.0
+    for idx in range(len(routed) - 1):
+        mid = 0.5 * (routed[idx]["end_sec"] + routed[idx + 1]["start_sec"])
+        routed[idx]["end_sec"] = mid
+        routed[idx + 1]["start_sec"] = mid
+    routed[-1]["end_sec"] = total_dur
+    return routed
+
+
 @CONVERTERS.register("seed_vc")
 class SeedVcConverter(ConverterPlugin):
-    """Seed-VC 44kHz 唱歌转换插件（全参数 recipe 透传 + 分段参考干声/分组打包推理）"""
+    """Seed-VC 44kHz 唱歌转换插件（全参数 recipe 透传 + 分段参考干声 + 逐句双维自动路由）"""
 
-    description = "Seed-VC 44kHz 零硬编码转换，支持 sparse/dense 分段参考干声与分段软门控"
+    description = "Seed-VC 44kHz 零硬编码转换，支持 sparse/dense 分段覆盖及 F0×H1-H2 逐句自动参考路由"
 
     def convert(
         self,
@@ -365,10 +468,71 @@ class SeedVcConverter(ConverterPlugin):
 
         pitch = int(convert_cfg["pitch"])
         base_params = dict(convert_cfg["params"])
+        auto_ref_routing = bool(base_params.get("auto_ref_routing", False))
+        allowed_refs = base_params.get("auto_ref_allowed_keys")
+        ref_overrides = base_params.get("ref_overrides") if isinstance(base_params.get("ref_overrides"), dict) else {}
         overrides = convert_cfg.get("section_overrides") or {}
         scoped_ranges = convert_cfg.get("_allowed_ranges")
         work_root = ctx.job_dir / f"seedvc_work_{output_wav.stem}"
         work_root.mkdir(parents=True, exist_ok=True)
+
+        # 模式 A：逐句「F0 × H1-H2」双维自动参考路由（每档参考仅加载 1 次模型）
+        if auto_ref_routing and not scoped_ranges:
+            routed_spans = _resolve_phrase_routing_spans(
+                ctx=ctx,
+                source_wav=source_wav,
+                character_profile=character_profile,
+                pitch=pitch,
+                allowed_ref_keys=list(allowed_refs) if isinstance(allowed_refs, list) else None,
+            )
+            if routed_spans:
+                grouped_refs: Dict[str, List[Tuple[float, float]]] = {}
+                for sp in routed_spans:
+                    grouped_refs.setdefault(str(sp["type"]), []).append((float(sp["start_sec"]), float(sp["end_sec"])))
+
+                src_info = sf.info(str(source_wav))
+                src_dur = src_info.frames / float(src_info.samplerate) if src_info.samplerate > 0 else None
+                out_sr = src_info.samplerate
+                cf_sec = 0.08
+                pad_for_cf = max(cf_sec, 0.25)
+                tracks_by_ref: Dict[str, Any] = {}
+                print(
+                    f"[*] [Seed-VC 双维自动路由] 共 {len(routed_spans)} 个乐句段，"
+                    f"归并为 {len(grouped_refs)} 个参考桶: {list(grouped_refs.keys())}"
+                )
+                for rk, ranges in grouped_refs.items():
+                    sec_hint = "sparse" if rk in ("soft", "falsetto") else "dense"
+                    sec_ov = overrides.get(sec_hint, {}) if isinstance(overrides.get(sec_hint), dict) else {}
+                    rk_ov = ref_overrides.get(rk, {}) if isinstance(ref_overrides.get(rk), dict) else {}
+                    merged = {**base_params, **sec_ov, **rk_ov, "ref_key": rk}
+                    sec_pitch = int(merged.pop("pitch", pitch))
+                    sec_wav = work_root / f"refbucket_{rk}.wav"
+                    padded_ranges = pad_and_merge_ranges(ranges, pad_sec=pad_for_cf, max_sec=src_dur)
+                    print(f"[*] [Seed-VC 参考桶: {rk}] 共 {len(ranges)} 段 | cfg={merged.get('cfg_rate')}")
+                    res = _run_seedvc_batch(
+                        source_wav,
+                        sec_wav,
+                        work_root / f"batch_ref_{rk}",
+                        character_profile,
+                        sec_pitch,
+                        merged,
+                        allowed_ranges=padded_ranges,
+                    )
+                    if res is None:
+                        continue
+                    y, sr = sf.read(str(res), dtype="float32")
+                    ym = y.mean(axis=1) if y.ndim > 1 else y
+                    out_sr = sr
+                    tracks_by_ref[rk] = ym
+
+                if not tracks_by_ref:
+                    shutil.copy2(source_wav, output_wav)
+                else:
+                    canvas = blend_section_tracks(tracks_by_ref, routed_spans, out_sr, crossfade_sec=cf_sec)
+                    sf.write(str(output_wav), canvas.astype(np.float32), out_sr, subtype="FLOAT")
+
+                print(f"[✓] seed_vc 双维自动路由转换完成 -> {output_wav.name} | 耗时: {time.perf_counter() - t0:.2f}s")
+                return output_wav
 
         if not overrides or not sections:
             res = _run_seedvc_batch(

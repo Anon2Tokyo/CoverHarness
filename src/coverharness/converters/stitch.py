@@ -283,6 +283,8 @@ def apply_convert_span_overrides(
             if span_eng == default_engine
             else dict(sp.get("params") or {})
         )
+        if span_eng == "seed_vc" and "auto_ref_routing" not in (sp.get("params") or {}):
+            span_params["auto_ref_routing"] = False
 
         p0_sec = max(0.0, s_sec - pad_sec)
         p1_sec = min(total_src_sec, e_sec + pad_sec)

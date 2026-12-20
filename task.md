@@ -20,7 +20,7 @@
 | **M3** | 分离链升级与「鼓组免疫」伴奏变调 | 全链 float32、去混响+回声、和声独立轨、移调不伤鼓组瞬态 | `[x] 已完成` |
 | **M4** | 录音室级 DSP 混音链补完 | N 段参数 EQ、气口柔和控制、超采样饱和、混响尾音与乒乓延迟 | `[x] 已完成` |
 | **M5** | 歌唱神经质检与 MixCritic 自愈闭环 | PSR/相位/混音后复检、`SingMOS-Pro`、`Audiobox`、结构化修复提示 | `[x] 已完成` |
-| **M6** | 逐句「F0 × H1-H2」双维参考自动路由 | 乐句级音高+闭合度双维匹配 `soft/mid/belt/high`，告别高潮偏素与假声误切怒音 | `[ ] 待开始` |
+| **M6** | 逐句「F0 × H1-H2」双维参考自动路由 | 乐句级音高+闭合度双维匹配 `soft/mid/belt/high`，告别高潮偏素与假声误切怒音 | `[x] 已完成` |
 | **M7** | 可选并行压缩增厚节点 `parallel_vocal_crush` | 1176 风格中低频并行重压 + 偶次谐波增厚，按曲风按需开关，零抒情歌副作用 | `[ ] 待开始` |
 | **M8** | 跨性别八度解耦与和声多声部防劈音诊断 | 自动计算男↔女高/低八度伴奏无损解耦方案，量化和声多声部转换风险 | `[ ] 待开始` |
 | **M9** | 多参考声纹审计与引擎感知修复闭环 | 按段对齐实际参考干声消除误报；全部审计器精准感知 `seed_vc` vs `rvc_v2` | `[ ] 待开始` |
@@ -166,7 +166,7 @@
 
 ## M6：逐句「F0 × H1-H2」双维参考自动路由
 
-- [ ] **M6.1 乐句切分与双维（音高 × 发声闭合度）参考匹配引擎**
+- [x] **M6.1 乐句切分与双维（音高 × 发声闭合度）参考匹配引擎**
   - 文件：`src/coverharness/analyzers/features.py`、`src/coverharness/analyzers/acoustic_profiler.py`、`src/coverharness/cli.py`
   - 改动：
     - 新增 `analyze_phrase_routing(voc_m, sr, f0, voiced, f0_frame_sec, target_pitch, character_profile)`：
@@ -174,12 +174,12 @@
       - 计算每个乐句移调后的 `projected_f0_p50_hz / p90_hz`、声带闭合度 `h1_h2_db`、频谱倾斜 `spectral_tilt_db_per_oct`、`effort_label`；
       - 与角色 `acoustic_profile.refs_profile` 做 **标准化双维加权距离匹配**（移调后对数音高差 + `H1-H2` 发声闭合度差 + 频谱倾斜差），输出 `phrase_routing_map`（含每个乐句推荐 `ref_key`、理由与置信度，确保高音实声选 `belt/high`、高音气声假声选 `soft`）。
     - 在 `cli.py` 的 `analyze` 阶段合并输出 `phrase_routing_map` 到 `song_profile.json`。
-- [ ] **M6.2 Seed-VC 转换器支持按双维路由自动分桶推理**
+- [x] **M6.2 Seed-VC 转换器支持按双维路由自动分桶推理**
   - 文件：`src/coverharness/converters/seed_vc.py`、`src/coverharness/recipe.py`
   - 改动：
     - 支持在 `convert.params` 声明 `"auto_ref_routing": true`（默认 `false`，完全向后兼容）；
     - 开启时自动读取 `song_profile.json` 的 `phrase_routing_map`（若当前 `pitch` 与分析时默认推荐不同，实时按当前 `pitch` 重新计算目标 F0 匹配），按 `ref_key` 分桶打包推理（每档参考仅加载 1 次模型），再用重叠余弦交叉淡化平滑拼回整轨；同时保留每桶可叠加 `section_overrides` / `ref_overrides`（如针对 `belt/high` 提高 `cfg_rate`）。
-- [ ] **M6.3 验收与单测**
+- [x] **M6.3 验收与单测**
   - 在 `tests/test_harness_core.py` 新增 M6 单元测试：验证高音实声（低 `H1-H2`）路由至 `belt`、高音气声（高 `H1-H2`）路由至 `soft`、低音柔和路由至 `soft`，以及 `seed_vc` `_apply_envelope_and_gate` 局部段落缩放回归测试（覆盖 `6f7bff0`）。
 
 ---

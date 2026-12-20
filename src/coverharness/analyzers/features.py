@@ -605,3 +605,273 @@ def estimate_tempo_profile(inst_mono, sr: int) -> Dict[str, Any]:
         "pre_delay_1_16_ms": round(beat_ms / 4.0, 1),
         "pre_delay_1_32_ms": round(beat_ms / 8.0, 1),
     }
+
+
+def match_ref_for_acoustic_features(
+    target_f0_p50_hz: float,
+    target_f0_p90_hz: float,
+    h1_h2_db: float,
+    spectral_tilt_db_per_oct: float,
+    refs_profile: Dict[str, Any],
+    allowed_keys: Optional[List[str]] = None,
+) -> Dict[str, Any]:
+    """
+    基于【目标音高 (log2 F0) × 声带闭合度 (H1-H2) × 频谱倾斜】的多维声学距离，
+    从角色 refs_profile 中挑选最匹配的参考干声 ref_key（全歌、全语种、全角色通用）。
+
+    关键声学防错：
+      - 高音 + 强闭合（低 H1-H2，如摇滚/爆发副歌）-> 优先匹配 belt / high
+      - 高音 + 气声假声（高 H1-H2，如中国风戏腔/轻声头声）-> 避免误切怒音，优先匹配 soft / falsetto / mid
+    """
+    if not isinstance(refs_profile, dict) or not refs_profile:
+        return {"ref_key": "default", "distance": 0.0, "confidence": 0.0, "reason": "no_refs_profile"}
+
+    canonical_order = ["soft", "falsetto", "mid", "default", "belt", "high"]
+    ordered_keys = [k for k in canonical_order if k in refs_profile] + [
+        k for k in refs_profile.keys() if k not in canonical_order
+    ]
+    if allowed_keys:
+        allow_set = set(allowed_keys)
+        ordered_keys = [k for k in ordered_keys if k in allow_set]
+    if not ordered_keys:
+        return {"ref_key": "default", "distance": 0.0, "confidence": 0.0, "reason": "no_allowed_refs"}
+
+    # 去重指向完全相同文件的别名（如 high -> ref_belt.wav），保留排序靠前的主键
+    seen_files = set()
+    candidates: List[Tuple[str, Dict[str, Any]]] = []
+    for k in ordered_keys:
+        rp = refs_profile.get(k)
+        if not isinstance(rp, dict):
+            continue
+        f_tag = str(rp.get("file") or k)
+        if f_tag in seen_files:
+            continue
+        seen_files.add(f_tag)
+        candidates.append((k, rp))
+    if not candidates:
+        return {"ref_key": ordered_keys[0], "distance": 0.0, "confidence": 0.0, "reason": "fallback_first"}
+
+    scores: List[Tuple[float, str, str]] = []
+    for rk, rp in candidates:
+        re = rp.get("effort") or {}
+        if not re.get("measured"):
+            continue
+        ref_p50 = float(rp.get("f0_p50_hz") or 0.0)
+        ref_p90 = float(rp.get("f0_p90_hz") or 0.0)
+        ref_h12 = float(re.get("h1_h2_db", 3.0))
+        ref_tilt = float(re.get("spectral_tilt_db_per_oct", -6.0))
+
+        # 1. 对数音高距离（半音）
+        d_pitch = 0.0
+        if target_f0_p50_hz > 40.0 and ref_p50 > 40.0:
+            d50 = abs(12.0 * math.log2(target_f0_p50_hz / ref_p50))
+            if target_f0_p90_hz > 40.0 and ref_p90 > 40.0:
+                d90 = abs(12.0 * math.log2(target_f0_p90_hz / ref_p90))
+                d_pitch = (0.65 * d50 + 0.35 * d90) / 3.5
+                # 高音大幅超出参考 P90 时增加向上外推惩罚（防极限高音发薄）
+                excess_st = 12.0 * math.log2(target_f0_p90_hz / ref_p90) - 2.5
+                if excess_st > 0.0:
+                    d_pitch += 0.25 * (excess_st / 3.0)
+            else:
+                d_pitch = d50 / 3.5
+
+        # 2. 声带闭合度（H1-H2）距离 + 强气声/强挤压反相惩罚（防假声误切怒音）
+        d_h12 = abs(float(h1_h2_db) - ref_h12) / 6.0
+        glottal_penalty = 0.0
+        if float(h1_h2_db) >= 9.0 and ref_h12 <= 1.0:
+            glottal_penalty = 1.4
+        elif float(h1_h2_db) <= 0.5 and ref_h12 >= 10.0:
+            glottal_penalty = 1.4
+
+        # 3. 频谱倾斜距离
+        d_tilt = abs(float(spectral_tilt_db_per_oct) - ref_tilt) / 3.5
+
+        total = 1.0 * d_pitch + 1.35 * d_h12 + 0.45 * d_tilt + glottal_penalty
+        reason = (
+            f"d_pitch={d_pitch:.2f}, d_h1h2={d_h12:.2f}, d_tilt={d_tilt:.2f}"
+            + (f", glottal_pen={glottal_penalty:.1f}" if glottal_penalty > 0 else "")
+        )
+        scores.append((total, rk, reason))
+
+    if not scores:
+        return {"ref_key": candidates[0][0], "distance": 0.0, "confidence": 0.0, "reason": "no_measured_effort"}
+
+    scores.sort(key=lambda x: x[0])
+    best_dist, best_k, best_reason = scores[0]
+    if len(scores) >= 2:
+        margin = scores[1][0] - best_dist
+        conf = round(max(0.0, min(1.0, margin / (margin + 0.8))), 3)
+    else:
+        conf = 1.0
+    return {
+        "ref_key": best_k,
+        "distance": round(best_dist, 3),
+        "confidence": conf,
+        "reason": best_reason,
+    }
+
+
+def analyze_phrase_routing(
+    voc_mono,
+    sr: int,
+    f0_hz,
+    voiced_mask,
+    f0_frame_sec: float,
+    target_pitch: int,
+    character_profile: Optional[Dict[str, Any]] = None,
+    min_silence_sec: float = 0.45,
+    min_phrase_sec: float = 1.8,
+) -> Dict[str, Any]:
+    """
+    基于静音谷切分乐句，逐句计算【移调后目标音高 × 发声闭合度 (H1-H2) × 频谱倾斜】，
+    并与角色 refs_profile 做双维声学距离匹配，输出 phrase_routing_map。
+    """
+    import numpy as np
+
+    if voc_mono is None or len(voc_mono) < max(4096, sr):
+        return {"measured": False, "phrases": [], "ref_buckets": {}}
+
+    char_ap = (character_profile or {}).get("acoustic_profile") or {}
+    refs_prof = char_ap.get("refs_profile") if isinstance(char_ap, dict) else None
+    has_refs = isinstance(refs_prof, dict) and len(refs_prof) > 0
+
+    hop = max(1, int(round(0.02 * sr)))
+    n_frames = len(voc_mono) // hop
+    if n_frames < 10:
+        return {"measured": False, "phrases": [], "ref_buckets": {}}
+
+    rms = np.sqrt(np.mean(voc_mono[: n_frames * hop].reshape(n_frames, hop) ** 2, axis=1) + 1e-12)
+    rms_th = max(float(np.percentile(rms, 85)) * 0.12, 0.008)
+    active = rms >= rms_th
+
+    # 填补短于 min_silence_sec 的静音间隙，得到自然乐句区间
+    min_sil_frames = max(1, int(round(min_silence_sec / 0.02)))
+    filled = active.copy()
+    i = 0
+    while i < n_frames:
+        if not filled[i]:
+            j = i
+            while j < n_frames and not filled[j]:
+                j += 1
+            if i > 0 and j < n_frames and (j - i) < min_sil_frames:
+                filled[i:j] = True
+            i = j
+        else:
+            i += 1
+
+    raw_phrases: List[List[float]] = []
+    in_seg = False
+    s_idx = 0
+    for idx, flag in enumerate(filled):
+        if flag and not in_seg:
+            s_idx = idx
+            in_seg = True
+        elif not flag and in_seg:
+            if (idx - s_idx) * 0.02 >= 0.35:
+                raw_phrases.append([s_idx * 0.02, idx * 0.02])
+            in_seg = False
+    if in_seg and (n_frames - s_idx) * 0.02 >= 0.35:
+        raw_phrases.append([s_idx * 0.02, len(voc_mono) / float(sr)])
+
+    if not raw_phrases:
+        return {"measured": False, "phrases": [], "ref_buckets": {}}
+
+    # 合并过短碎句（< min_phrase_sec）到较近的相邻乐句（间距 <= 2.5s）
+    merged_phrases: List[List[float]] = []
+    for seg in raw_phrases:
+        if (
+            merged_phrases
+            and (seg[1] - seg[0] < min_phrase_sec or merged_phrases[-1][1] - merged_phrases[-1][0] < min_phrase_sec)
+            and (seg[0] - merged_phrases[-1][1] <= 2.5)
+        ):
+            merged_phrases[-1][1] = seg[1]
+        else:
+            merged_phrases.append(list(seg))
+
+    scale_p = 2.0 ** (float(target_pitch) / 12.0)
+    f0_arr = np.asarray(f0_hz, dtype=np.float32) if f0_hz is not None else np.zeros(0, dtype=np.float32)
+    v_arr = np.asarray(voiced_mask, dtype=bool) if voiced_mask is not None else np.zeros(0, dtype=bool)
+
+    phrases_out: List[Dict[str, Any]] = []
+    for s_sec, e_sec in merged_phrases:
+        a0 = max(0, int(round(s_sec * sr)))
+        a1 = min(len(voc_mono), int(round(e_sec * sr)))
+        if a1 - a0 < 4096:
+            continue
+        f0_i0 = max(0, int(round(s_sec / f0_frame_sec))) if f0_frame_sec > 0 else 0
+        f0_i1 = min(len(f0_arr), int(round(e_sec / f0_frame_sec))) if f0_frame_sec > 0 else 0
+        pf0 = f0_arr[f0_i0:f0_i1]
+        pv = v_arr[f0_i0:f0_i1]
+        valid_f0 = pf0[pv] if (len(pf0) > 0 and len(pv) == len(pf0)) else np.zeros(0, dtype=np.float32)
+        if len(valid_f0) >= 4:
+            src_p50 = float(np.percentile(valid_f0, 50))
+            src_p90 = float(np.percentile(valid_f0, 90))
+        else:
+            src_p50 = 0.0
+            src_p90 = 0.0
+
+        eff = analyze_vocal_effort(
+            voc_mono[a0:a1],
+            sr,
+            f0_hz=pf0 if len(pf0) > 0 else None,
+            voiced_mask=pv if len(pv) > 0 else None,
+            frame_sec=f0_frame_sec,
+        )
+        h12 = float(eff.get("h1_h2_db", 3.0)) if eff.get("measured") else 3.0
+        tilt = float(eff.get("spectral_tilt_db_per_oct", -6.0)) if eff.get("measured") else -6.0
+        proj_p50 = src_p50 * scale_p
+        proj_p90 = src_p90 * scale_p
+
+        if has_refs:
+            m = match_ref_for_acoustic_features(proj_p50, proj_p90, h12, tilt, refs_prof)
+            rec_key = m["ref_key"]
+            dist = m["distance"]
+            conf = m["confidence"]
+        else:
+            rec_key = "default"
+            dist = 0.0
+            conf = 0.0
+
+        phrases_out.append(
+            {
+                "start_sec": round(s_sec, 2),
+                "end_sec": round(e_sec, 2),
+                "src_f0_p50_hz": round(src_p50, 1),
+                "src_f0_p90_hz": round(src_p90, 1),
+                "projected_f0_p50_hz": round(proj_p50, 1),
+                "projected_f0_p90_hz": round(proj_p90, 1),
+                "h1_h2_db": round(h12, 2),
+                "spectral_tilt_db_per_oct": round(tilt, 2),
+                "effort_label": str(eff.get("effort_label", "balanced_modal")) if eff.get("measured") else "unknown",
+                "recommended_ref_key": rec_key,
+                "match_distance": dist,
+                "match_confidence": conf,
+            }
+        )
+
+    # 合并相邻且推荐相同 ref_key 的乐句（间距 <= 4.0s），减少碎片切分
+    consolidated: List[Dict[str, Any]] = []
+    for p in phrases_out:
+        if (
+            consolidated
+            and consolidated[-1]["recommended_ref_key"] == p["recommended_ref_key"]
+            and (p["start_sec"] - consolidated[-1]["end_sec"] <= 4.0)
+        ):
+            prev = consolidated[-1]
+            prev["end_sec"] = p["end_sec"]
+            prev["projected_f0_p90_hz"] = round(max(prev["projected_f0_p90_hz"], p["projected_f0_p90_hz"]), 1)
+            prev["src_f0_p90_hz"] = round(max(prev["src_f0_p90_hz"], p["src_f0_p90_hz"]), 1)
+        else:
+            consolidated.append(dict(p))
+
+    ref_buckets: Dict[str, List[List[float]]] = {}
+    for p in consolidated:
+        ref_buckets.setdefault(p["recommended_ref_key"], []).append([p["start_sec"], p["end_sec"]])
+
+    return {
+        "measured": bool(consolidated),
+        "target_pitch_used": int(target_pitch),
+        "phrase_count": len(consolidated),
+        "ref_buckets": ref_buckets,
+        "phrases": consolidated,
+    }
