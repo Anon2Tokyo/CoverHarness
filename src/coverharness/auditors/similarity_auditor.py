@@ -20,43 +20,60 @@ _CAMPPLUS_CLS = None
 
 
 def _load_campplus_cls(seed_vc_dir: Path):
-    """安全加载 Seed-VC 的 CAMPPlus 类，防止与 audio_separator/demucs 等依赖在 sys.modules 中注入的同名顶层 `modules` 冲突。"""
+    """安全加载 Seed-VC 的 CAMPPlus 类。
+
+    说明：Seed-VC 的 `modules/` 目录通常不含 `__init__.py`（namespace package），
+    一旦同进程其他依赖（如 audio_separator / demucs）在 `sys.path` 上暴露了常规文件 `modules.py`，
+    Python 的常规 import 优先级会永远优先加载 `modules.py` 导致 `No module named 'modules.campplus'`。
+    因此通过 `importlib.util.spec_from_file_location` 直接按绝对路径加载 `layers.py` 与 `DTDNN.py`，
+    并在导入期间临时隔离 `sys.modules['modules*']`、结束后无损恢复。
+    """
     global _CAMPPLUS_CLS
     if _CAMPPLUS_CLS is not None:
         return _CAMPPLUS_CLS
 
-    seedvc_str = str(seed_vc_dir)
-    if seedvc_str not in sys.path:
-        sys.path.insert(0, seedvc_str)
-    elif sys.path[0] != seedvc_str:
-        sys.path.remove(seedvc_str)
-        sys.path.insert(0, seedvc_str)
+    import importlib.util
+    import types
 
-    seed_modules_dir = str((seed_vc_dir / "modules").resolve()).lower()
-    existing = sys.modules.get("modules")
-    needs_swap = False
-    if existing is not None:
-        existing_paths = [str(Path(p).resolve()).lower() for p in getattr(existing, "__path__", [])]
-        if not existing_paths or seed_modules_dir not in existing_paths:
-            needs_swap = True
+    camp_dir = seed_vc_dir / "modules" / "campplus"
+    layers_py = camp_dir / "layers.py"
+    dtdnn_py = camp_dir / "DTDNN.py"
+    if not dtdnn_py.is_file():
+        raise FileNotFoundError(f"CAMPPlus DTDNN.py not found under: {camp_dir}")
 
     stashed: Dict[str, Any] = {}
-    if needs_swap:
-        for k in list(sys.modules.keys()):
-            if k == "modules" or k.startswith("modules."):
-                stashed[k] = sys.modules.pop(k)
+    for k in list(sys.modules.keys()):
+        if k == "modules" or k.startswith("modules."):
+            stashed[k] = sys.modules.pop(k)
 
     try:
-        from modules.campplus.DTDNN import CAMPPlus  # type: ignore
+        pkg_modules = types.ModuleType("modules")
+        pkg_modules.__path__ = [str(seed_vc_dir / "modules")]
+        pkg_camp = types.ModuleType("modules.campplus")
+        pkg_camp.__path__ = [str(camp_dir)]
+        sys.modules["modules"] = pkg_modules
+        sys.modules["modules.campplus"] = pkg_camp
 
-        _CAMPPLUS_CLS = CAMPPlus
+        if layers_py.is_file():
+            spec_layers = importlib.util.spec_from_file_location("modules.campplus.layers", str(layers_py))
+            assert spec_layers and spec_layers.loader
+            mod_layers = importlib.util.module_from_spec(spec_layers)
+            sys.modules["modules.campplus.layers"] = mod_layers
+            spec_layers.loader.exec_module(mod_layers)
+
+        spec_dtdnn = importlib.util.spec_from_file_location("modules.campplus.DTDNN", str(dtdnn_py))
+        assert spec_dtdnn and spec_dtdnn.loader
+        mod_dtdnn = importlib.util.module_from_spec(spec_dtdnn)
+        sys.modules["modules.campplus.DTDNN"] = mod_dtdnn
+        spec_dtdnn.loader.exec_module(mod_dtdnn)
+
+        _CAMPPLUS_CLS = mod_dtdnn.CAMPPlus
         return _CAMPPLUS_CLS
     finally:
-        if stashed:
-            for k in list(sys.modules.keys()):
-                if k == "modules" or k.startswith("modules."):
-                    sys.modules.pop(k, None)
-            sys.modules.update(stashed)
+        for k in list(sys.modules.keys()):
+            if k == "modules" or k.startswith("modules."):
+                sys.modules.pop(k, None)
+        sys.modules.update(stashed)
 
 
 @AUDITORS.register("speaker_similarity_auditor")

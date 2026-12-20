@@ -326,6 +326,8 @@ def _run_seedvc_batch(
     style_alpha = float(params.get("style_blend_alpha", default_alpha))
     f0_cutoff = float(params.get("f0_smooth_cutoff_hz", 10.0))
     f0_glitch = float(params.get("f0_glitch_semitones", 1.5))
+    f0_fold_min = float(params.get("f0_fold_min_hz", 0.0))
+    f0_fold_max = float(params.get("f0_fold_max_hz", 0.0))
     overlap_frames = int(params.get("overlap_frame_len", 32))
 
     print(
@@ -370,6 +372,10 @@ def _run_seedvc_batch(
             str(f0_cutoff),
             "--f0-glitch-semitones",
             str(f0_glitch),
+            "--f0-fold-min-hz",
+            str(f0_fold_min),
+            "--f0-fold-max-hz",
+            str(f0_fold_max),
             "--overlap-frame-len",
             str(overlap_frames),
         ]

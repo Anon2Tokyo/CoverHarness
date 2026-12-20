@@ -296,6 +296,28 @@ def run_bridge_inference(args: argparse.Namespace) -> Path:
         f0_ori_np = f0_fn(ori_waves_16k[0], thred=0.03)
         f0_alt_np = f0_fn(converted_waves_16k[0], thred=0.03)
 
+        f0_fold_min = float(getattr(args, "f0_fold_min_hz", 0.0) or 0.0)
+        f0_fold_max = float(getattr(args, "f0_fold_max_hz", 0.0) or 0.0)
+        if f0_fold_min > 0.0 or f0_fold_max > 0.0:
+            arr_f = np.asarray(f0_alt_np, dtype=np.float32).copy()
+            v_mask = np.isfinite(arr_f) & (arr_f > 20.0)
+            if f0_fold_min > 0.0:
+                for _ in range(3):
+                    lo = v_mask & (arr_f < f0_fold_min)
+                    if not np.any(lo):
+                        break
+                    arr_f[lo] *= 2.0
+            if f0_fold_max > 0.0:
+                for _ in range(3):
+                    hi = v_mask & (arr_f > f0_fold_max)
+                    if not np.any(hi):
+                        break
+                    arr_f[hi] *= 0.5
+            f0_alt_np = arr_f
+            print(
+                f"[*] [seedvc_bridge] 双声部八度折叠防抽搐生效: fold_range=[{f0_fold_min:.1f}, {f0_fold_max:.1f}]Hz"
+            )
+
         f0_cutoff = float(args.f0_smooth_cutoff_hz)
         glitch_st = float(args.f0_glitch_semitones)
         if f0_cutoff > 0.0 or glitch_st > 0.0:
@@ -419,6 +441,8 @@ def main():
     parser.add_argument("--style-blend-alpha", type=float, default=0.45)
     parser.add_argument("--f0-smooth-cutoff-hz", type=float, default=10.0)
     parser.add_argument("--f0-glitch-semitones", type=float, default=1.5)
+    parser.add_argument("--f0-fold-min-hz", type=float, default=0.0)
+    parser.add_argument("--f0-fold-max-hz", type=float, default=0.0)
     parser.add_argument("--overlap-frame-len", type=int, default=32)
     args = parser.parse_args()
     run_bridge_inference(args)
