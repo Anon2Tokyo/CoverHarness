@@ -32,6 +32,7 @@ class VocalArtifactAuditor(AuditorPlugin):
         src_path = Path(targets.get("source_wav", ctx.clean_vocals_wav))
         cfg = params or {}
         max_harsh_delta = float(cfg.get("max_harsh_delta_db", 2.5))
+        max_fatigue_delta = float(cfg.get("max_fatigue_2k_4k2_delta_db", 3.0))
         max_sil_rms_db = float(cfg.get("max_silence_rms_db", -46.0))
         max_sib_delta = float(cfg.get("max_sibilance_delta_db", 3.5))
 
@@ -59,6 +60,31 @@ class VocalArtifactAuditor(AuditorPlugin):
             - src_spec.get("warmth_150_350_rel_db", 0.0),
             2,
         )
+
+        # 1.5 M11.4: 2.0-4.2kHz 听觉疲劳窄带相对能量偏移（专抓被宽带 2.5-6.5kHz 均值掩盖的刺耳尖峰）
+        def _fatigue_2k_4k2_rel_db(y_arr, rate: int) -> float:
+            if len(y_arr) < 4096 or rate < 10000:
+                return 0.0
+            n_fft_f = 4096
+            hop_f = 1024
+            nf_f = max(1, (len(y_arr) - n_fft_f) // hop_f)
+            frames_f = np.lib.stride_tricks.as_strided(
+                y_arr,
+                shape=(nf_f, n_fft_f),
+                strides=(y_arr.strides[0] * hop_f, y_arr.strides[0]),
+            )
+            r_f = np.sqrt(np.mean(frames_f ** 2, axis=1) + 1e-12)
+            act_f = r_f >= max(float(np.percentile(r_f, 85)) * 0.15, 0.01)
+            if int(act_f.sum()) < 3:
+                act_f = np.ones(nf_f, dtype=bool)
+            win_f = np.hanning(n_fft_f).astype(np.float32)
+            psd_f = np.mean(np.abs(np.fft.rfft(frames_f[act_f] * win_f[None, :], axis=1)) ** 2, axis=0)
+            freqs_f = np.fft.rfftfreq(n_fft_f, d=1.0 / rate)
+            e_fat = float(np.sum(psd_f[(freqs_f >= 2000.0) & (freqs_f <= 4200.0)])) + 1e-12
+            e_body = float(np.sum(psd_f[(freqs_f >= 350.0) & (freqs_f <= 1800.0)])) + 1e-12
+            return round(10.0 * float(np.log10(e_fat / e_body)), 2)
+
+        fatigue_2k_4k2_delta = round(_fatigue_2k_4k2_rel_db(conv_m, csr) - _fatigue_2k_4k2_rel_db(src_m, csr), 2)
 
         # 2. 原唱静音段残留（专抓 Seed-VC 拖音、呼吸杂音与底噪）
         hop = max(1, int(csr * 0.02))
@@ -160,6 +186,21 @@ class VocalArtifactAuditor(AuditorPlugin):
                     "spans": [],
                 }
             )
+        if fatigue_2k_4k2_delta > max_fatigue_delta:
+            warnings.append(
+                f"干声 2.0-4.2kHz 听觉疲劳窄带偏高 {fatigue_2k_4k2_delta:+.2f} dB (阈值 <= {max_fatigue_delta:+.1f} dB)，"
+                + ("存在高音尖刺/塑料感风险，建议降低 cfg_rate (<=0.68) 并在 3.2-3.8kHz 适度衰减" if is_seedvc else "存在中高频刺耳疲劳风险，建议在 3.2-3.8kHz 衰减 presence_db")
+            )
+            repair_hints.append(
+                {
+                    "param_path": "mix.vocal_chain[vocal_eq_dynamics].presence_db",
+                    "action": "decrease",
+                    "suggested_delta": round(max(-2.5, -(fatigue_2k_4k2_delta - max_fatigue_delta + 0.8)), 2),
+                    "bounds": [-4.0, 1.0],
+                    "reason": f"2.0-4.2kHz 窄带听觉疲劳尖峰偏移 {fatigue_2k_4k2_delta:+.2f} dB",
+                    "spans": [],
+                }
+            )
         if warmth_delta < -3.0:
             warnings.append(
                 f"干声 150-350Hz 中低频暖度偏薄 {warmth_delta:+.2f} dB，建议在 mix 中适当提升 warm_db (+1.0~+2.5 dB)"
@@ -212,6 +253,7 @@ class VocalArtifactAuditor(AuditorPlugin):
             "repair_hints": repair_hints,
             "metrics": {
                 "harsh_2500_6500_delta_db": harsh_delta,
+                "fatigue_2k_4k2_delta_db": fatigue_2k_4k2_delta,
                 "warmth_150_350_delta_db": warmth_delta,
                 "sibilance_6k_9k_crest_db": conv_sib_crest,
                 "sibilance_6k_9k_delta_db": sib_delta_db,

@@ -614,6 +614,7 @@ def match_ref_for_acoustic_features(
     spectral_tilt_db_per_oct: float,
     refs_profile: Dict[str, Any],
     allowed_keys: Optional[List[str]] = None,
+    section_type: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     基于【目标音高 (log2 F0) × 声带闭合度 (H1-H2) × 频谱倾斜】的多维声学距离，
@@ -686,10 +687,14 @@ def match_ref_for_acoustic_features(
         # 3. 频谱倾斜距离
         d_tilt = abs(float(spectral_tilt_db_per_oct) - ref_tilt) / 3.5
 
-        total = 1.0 * d_pitch + 1.35 * d_h12 + 0.45 * d_tilt + glottal_penalty
+        # 4. M11.3: 伴奏密度平滑阻尼（sparse 稀疏伴奏段如纯钢琴独奏对极限 high 档施加平滑阻尼，防断崖式变尖割裂）
+        sparse_damping = 1.8 if (section_type == "sparse" and rk == "high") else 0.0
+
+        total = 1.0 * d_pitch + 1.35 * d_h12 + 0.45 * d_tilt + glottal_penalty + sparse_damping
         reason = (
             f"d_pitch={d_pitch:.2f}, d_h1h2={d_h12:.2f}, d_tilt={d_tilt:.2f}"
             + (f", glottal_pen={glottal_penalty:.1f}" if glottal_penalty > 0 else "")
+            + (f", sparse_damp={sparse_damping:.1f}" if sparse_damping > 0 else "")
         )
         scores.append((total, rk, reason))
 
@@ -721,6 +726,7 @@ def analyze_phrase_routing(
     character_profile: Optional[Dict[str, Any]] = None,
     min_silence_sec: float = 0.45,
     min_phrase_sec: float = 1.8,
+    sections: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """
     基于静音谷切分乐句，逐句计算【移调后目标音高 × 发声闭合度 (H1-H2) × 频谱倾斜】，
@@ -822,8 +828,25 @@ def analyze_phrase_routing(
         proj_p50 = src_p50 * scale_p
         proj_p90 = src_p90 * scale_p
 
+        # 根据 structure.sections 判断该乐句主体所处的伴奏密度 (sparse / dense)
+        sec_type_for_phrase: Optional[str] = None
+        if sections:
+            best_ov = 0.0
+            for sec in sections:
+                ov = min(e_sec, float(sec.get("end_sec", 0.0))) - max(s_sec, float(sec.get("start_sec", 0.0)))
+                if ov > best_ov:
+                    best_ov = ov
+                    sec_type_for_phrase = str(sec.get("type", "dense"))
+
         if has_refs:
-            m = match_ref_for_acoustic_features(proj_p50, proj_p90, h12, tilt, refs_prof)
+            m = match_ref_for_acoustic_features(
+                proj_p50,
+                proj_p90,
+                h12,
+                tilt,
+                refs_prof,
+                section_type=sec_type_for_phrase,
+            )
             rec_key = m["ref_key"]
             dist = m["distance"]
             conf = m["confidence"]
@@ -836,6 +859,7 @@ def analyze_phrase_routing(
             {
                 "start_sec": round(s_sec, 2),
                 "end_sec": round(e_sec, 2),
+                "section_type": sec_type_for_phrase or "dense",
                 "src_f0_p50_hz": round(src_p50, 1),
                 "src_f0_p90_hz": round(src_p90, 1),
                 "projected_f0_p50_hz": round(proj_p50, 1),

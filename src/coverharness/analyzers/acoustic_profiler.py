@@ -500,7 +500,7 @@ class AcousticProfilerAnalyzer(AnalyzerPlugin):
             "by_section": effort_by_section,
         }
 
-        # 逐句「F0 × H1-H2」双维参考干声路由图（用于 Seed-VC auto_ref_routing 与 AI 精细调参）
+        # 逐句「F0 × H1-H2」双维参考干声路由图（结合伴奏密度阻尼保护，用于 Seed-VC auto_ref_routing 与 AI 精细调参）
         phrase_routing_map = analyze_phrase_routing(
             voc_m,
             sr,
@@ -509,6 +509,7 @@ class AcousticProfilerAnalyzer(AnalyzerPlugin):
             f0_frame_sec=f0_frame_sec,
             target_pitch=eff_pitch,
             character_profile=character_profile,
+            sections=structure.get("sections"),
         )
 
         # 全曲齿音中心频点与气口分布画像

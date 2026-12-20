@@ -425,6 +425,7 @@ def _resolve_phrase_routing_spans(
             spectral_tilt_db_per_oct=tilt,
             refs_profile=refs_prof,
             allowed_keys=allowed_ref_keys,
+            section_type=str(p.get("section_type")) if p.get("section_type") else None,
         )
         rk = str(m["ref_key"])
         if routed and routed[-1]["type"] == rk:

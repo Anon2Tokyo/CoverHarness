@@ -470,9 +470,12 @@ def extract_character_refs(
             # 识别乐器/吉他/合成器稳态残留：四分位音高波动过窄 (iqr_st < 1.0) 或 H1-H2 < -11dB（人声嘶吼极限约 -8dB，-15~-22dB 为电吉他失真谐波）
             is_inst_bleed = (iqr_st < 1.0 and upper_move_st < 0.8) or (h12 < -11.0)
             non_melodic_pen = -10.0 if is_inst_bleed else 0.0
+            # M11.2: 强化独唱纯净度门槛（solo_margin >= 20dB 显著加分，< 18dB 带和声残影显著扣分，防脏参考污染高音合成）
+            solo_purity_bonus = 2.0 if solo_db >= 20.0 else (-2.5 if solo_db < 18.0 else 0.0)
             clean_score = (
-                min(solo_db, 28.0) * 0.10
-                + max(-6.0, min(vi_db, 4.0)) * 0.14
+                min(solo_db, 32.0) * 0.12
+                + solo_purity_bonus
+                + max(-6.0, min(vi_db, 4.0)) * 0.12
                 + active_ratio * 3.0
                 + min(max(hnr, 0.0), 18.0) * 0.08
                 + non_melodic_pen
@@ -543,22 +546,22 @@ def extract_character_refs(
     )
     picked_list.append(selected["soft"])
 
-    # high: 最高 F0 P90 / P50 清晰高音锚点（防高音向上外推发薄，要求独唱清晰 solo_margin >= 8dB 优先）
+    # high: 最高 F0 P90 / P50 清晰高音锚点（强优先 solo_margin >= 20dB 纯净独唱，防止和声残影导致高音发尖发噪）
     f90_q50 = float(np.percentile(f0_p90s, 50))
     f90_span = max(float(np.percentile(f0_p90s, 90) - np.percentile(f0_p90s, 10)), 30.0)
     selected["high"] = _pick(
         lambda c: c["clean_score"]
-        + (1.5 if c["solo_margin_db"] >= 8.0 else -2.0)
-        + ((c["f0_p90_hz"] - f90_q50) / f90_span) * 3.6
-        + ((c["f0_p50_hz"] - f0_q50) / f0_span) * 1.6,
+        + (2.2 if c["solo_margin_db"] >= 20.0 else (-3.5 if c["solo_margin_db"] < 18.0 else 0.0))
+        + ((c["f0_p90_hz"] - f90_q50) / f90_span) * 3.2
+        + ((c["f0_p50_hz"] - f0_q50) / f0_span) * 1.4,
         picked_list,
     )
     picked_list.append(selected["high"])
 
-    # belt: 中高音区 + 最低 H1-H2（最强声带闭合爆发）+ 平坦频谱倾斜
+    # belt: 中高音区 + 最低 H1-H2（最强声带闭合爆发）+ 平坦频谱倾斜（同样强优先纯净独唱）
     selected["belt"] = _pick(
         lambda c: c["clean_score"]
-        + (1.2 if c["solo_margin_db"] >= 8.0 else -1.5)
+        + (2.0 if c["solo_margin_db"] >= 20.0 else (-3.0 if c["solo_margin_db"] < 18.0 else 0.0))
         - ((c["h1_h2_db"] - h12_q50) / h12_span) * 3.2
         + ((c["f0_p50_hz"] - f0_q50) / f0_span) * 1.6
         + ((c["spectral_tilt_db_per_oct"] - float(np.median(tilts))) / tilt_span) * 1.2,

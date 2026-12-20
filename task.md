@@ -25,7 +25,7 @@
 | **M8** | 跨性别八度解耦与和声多声部防劈音诊断 | 自动计算男↔女高/低八度伴奏无损解耦方案，量化和声多声部转换风险 | `[x] 已完成` |
 | **M9** | 多参考声纹审计与引擎感知修复闭环 | 按段对齐实际参考干声消除误报；全部审计器精准感知 `seed_vc` vs `rvc_v2` | `[x] 已完成` |
 | **M10** | 全自动参考提取 `extract-refs` + 文档与回归测试 | 一键从角色无损素材按 F0×H1-H2 四象限切出四档参考，补齐单测与 `SKILL.md` | `[x] 已完成` |
-| **M11** | 4 条通用「反古德哈特护栏」工程落地 | 并行压缩锁胸声低通、参考提取提纯净度、稀疏段路由阻尼、`2.0–4.2kHz` 听觉疲劳窄带监控 | `[ ] 待开始` |
+| **M11** | 4 条通用「反古德哈特护栏」工程落地 | 并行压缩锁胸声低通、参考提取提纯净度、稀疏段路由阻尼、`2.0–4.2kHz` 听觉疲劳窄带监控 | `[x] 已完成` |
 | **M12** | 零成本「独立 Subagent 盲听门禁」与 `blind-pack` CLI | 支持新歌单曲盲审与随机 A/B 盲听 PK 脱敏打包，写入 `SKILL.md` 强制盲听终审与否决权 | `[ ] 待开始` |
 
 ---
@@ -252,19 +252,19 @@
 
 ## M11：4 条通用「反古德哈特护栏」工程落地
 
-- [ ] **M11.1 `parallel_vocal_crush` 收紧为纯胸声安全默认（保护 `2k–5kHz` AI 毛刺雷区）**
+- [x] **M11.1 `parallel_vocal_crush` 收紧为纯胸声安全默认（保护 `2k–5kHz` AI 毛刺雷区）**
   - 文件：`src/coverharness/dsp/vocal_nodes.py`、`src/coverharness/recipe.py`
   - 改动：将 `parallel_vocal_crush` 默认参数与 `init-recipe` 模板收紧至 `lp_hz=1600.0`、`drive=1.25`、`bias=0.05`、`mix=0.12`（仍保留参数可配，但默认严格避开 `2k–5kHz` 声码器金属毛刺区，只增厚 `150–1600Hz` 胸声厚度）。
-- [ ] **M11.2 `extract-refs` 提高独唱纯净度硬门槛**
+- [x] **M11.2 `extract-refs` 提高独唱纯净度硬门槛**
   - 文件：`src/coverharness/character.py`
   - 改动：强化 `solo_margin_db >= 20 dB` 高纯净度优先权重，对 `< 18 dB` 混入和声/伴奏残影的窗口施加重扣分（同时保留在低纯净素材库下的优雅软降级），杜绝带残影的脏片段入选 `high / belt` 参考。
-- [ ] **M11.3 `phrase_routing_map` 引入伴奏密度平滑阻尼（防稀疏段断崖跳变）**
+- [x] **M11.3 `phrase_routing_map` 引入伴奏密度平滑阻尼（防稀疏段断崖跳变）**
   - 文件：`src/coverharness/analyzers/features.py`、`src/coverharness/analyzers/acoustic_profiler.py`、`src/coverharness/converters/seed_vc.py`
   - 改动：路由匹配可选传入当前乐句所处伴奏密度 `section_type`（`sparse` / `dense`）；在 `sparse` 稀疏伴奏段对直接切入 `high` 档施加平滑阻尼惩罚（不写死一刀切禁止，既防钢琴独奏副歌突然变尖断层，又不误伤极端清唱飙高音）。
-- [ ] **M11.4 新增 `2.0–4.2kHz` 听觉疲劳窄带监控**
+- [x] **M11.4 新增 `2.0–4.2kHz` 听觉疲劳窄带监控**
   - 文件：`src/coverharness/auditors/vocal_auditor.py`、`src/coverharness/auditors/mix_auditor.py`
   - 改动：在干声与成品混音质检中新增 `fatigue_2k_4k2_delta_db`（对比原唱/原曲的 `2.0–4.2kHz` 窄带相对能量偏移，专门抓出宽带 `2.5–6.5kHz` 均值掩盖不住的耳疲劳尖峰与贴图感），超标时输出结构化 `repair_hints`。
-- [ ] **M11.5 验收与单测**
+- [x] **M11.5 验收与单测**
   - 在 `tests/test_harness_core.py` 新增 M11 专项测试，验证上述 4 条护栏行为正确且不破坏任何已有测试。
 
 ---

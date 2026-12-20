@@ -1535,6 +1535,53 @@ def test_m10_extract_refs_cli_and_four_quadrant_selection(tmp_path: Path):
     assert args.command == "extract-refs" and args.dry_run is True
 
 
+def test_m11_anti_goodhart_guardrails(tmp_path: Path):
+    from coverharness.analyzers.features import match_ref_for_acoustic_features
+    from coverharness.recipe import build_recipe_template
+
+    # 1. M11.1: parallel_vocal_crush 默认安全低通 <= 1600Hz 且不放大 3kHz AI 毛刺区
+    tpl = build_recipe_template("nina", engine="seed_vc")
+    pvc_node = next(n for n in tpl["mix"]["vocal_chain"] if n["node"] == "parallel_vocal_crush")
+    assert pvc_node["enabled"] is False
+    assert pvc_node["params"]["lp_hz"] <= 1600.0 and pvc_node["params"]["drive"] <= 1.35
+
+    sr = 44100
+    t = np.linspace(0.0, 1.5, int(sr * 1.5), endpoint=False, dtype=np.float32)
+    y = (0.18 * np.sin(2.0 * np.pi * 300.0 * t) + 0.06 * np.sin(2.0 * np.pi * 3200.0 * t)).astype(np.float32)
+    in_w = tmp_path / "m11_pvc.wav"
+    sf.write(str(in_w), np.stack([y, y], axis=1), sr, subtype="FLOAT")
+    ctx = JobContext(job_dir=tmp_path, ffmpeg_bin="ffmpeg", ffprobe_bin="ffprobe")
+    res_pvc = DSP_NODES.create("parallel_vocal_crush").process(ctx, {"vocal_wav": in_w, "_step_idx": 1}, {})
+    y_out, _ = sf.read(str(res_pvc["vocal_wav"]), dtype="float32")
+    freqs = np.fft.rfftfreq(len(y), d=1.0 / sr)
+    sp_in = np.abs(np.fft.rfft(y))
+    sp_out = np.abs(np.fft.rfft(y_out[:, 0]))
+    g_3k2 = float(np.max(sp_out[(freqs > 3150) & (freqs < 3250)])) / (float(np.max(sp_in[(freqs > 3150) & (freqs < 3250)])) + 1e-9)
+    assert g_3k2 <= 1.05, f"默认 parallel_vocal_crush 不应放大 3.2kHz 毛刺区，实测增益={g_3k2:.2f}"
+
+    # 2. M11.3: sparse 稀疏伴奏段对 high 档施加平滑阻尼，防止钢琴过渡段突然切进极限高音档
+    refs_profile = {
+        "default": {"file": "ref_default.wav", "f0_p50_hz": 420.0, "f0_p90_hz": 520.0, "effort": {"measured": True, "h1_h2_db": -1.5, "spectral_tilt_db_per_oct": -3.2}},
+        "high": {"file": "ref_high.wav", "f0_p50_hz": 445.0, "f0_p90_hz": 590.0, "effort": {"measured": True, "h1_h2_db": -2.2, "spectral_tilt_db_per_oct": -3.0}},
+    }
+    m_dense = match_ref_for_acoustic_features(460.0, 600.0, -2.0, -3.0, refs_profile, section_type="dense")
+    m_sparse = match_ref_for_acoustic_features(460.0, 600.0, -2.0, -3.0, refs_profile, section_type="sparse")
+    assert m_dense["ref_key"] == "high"
+    assert m_sparse["ref_key"] == "default", f"sparse 段应平滑阻尼回退 default 而非硬切 high: {m_sparse}"
+
+    # 3. M11.4: 2.0-4.2kHz 听觉疲劳窄带监控能精准抓出 3kHz 尖峰告警
+    src_v = (0.20 * np.sin(2.0 * np.pi * 600.0 * t) + 0.02 * np.sin(2.0 * np.pi * 3200.0 * t)).astype(np.float32)
+    harsh_v = (0.20 * np.sin(2.0 * np.pi * 600.0 * t) + 0.10 * np.sin(2.0 * np.pi * 3200.0 * t)).astype(np.float32)
+    sp = tmp_path / "m11_src.wav"
+    hp = tmp_path / "m11_harsh.wav"
+    sf.write(str(sp), src_v, sr, subtype="FLOAT")
+    sf.write(str(hp), harsh_v, sr, subtype="FLOAT")
+    va = AUDITORS.create("vocal_artifact_auditor").audit(ctx, {"source_wav": sp, "converted_wav": hp, "engine": "seed_vc"})
+    assert va["metrics"]["fatigue_2k_4k2_delta_db"] > 6.0
+    assert any("2.0-4.2kHz" in w for w in va["warnings"])
+
+
+
 
 
 

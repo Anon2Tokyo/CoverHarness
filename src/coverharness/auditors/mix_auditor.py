@@ -175,15 +175,39 @@ class MixReferenceAuditor(AuditorPlugin):
         dry_p = Path(targets["dry_vocal_wav"]) if targets.get("dry_vocal_wav") else None
         post_dsp_sib_crest_db: Optional[float] = None
         post_dsp_sib_delta_db: Optional[float] = None
+        post_dsp_fatigue_2k_4k2_delta_db: Optional[float] = None
         if dry_p and dry_p.is_file():
             try:
                 dy_chk, dsr_chk = sf.read(str(dry_p), dtype="float32")
-                sib_post = analyze_sibilance_and_breath(_to_mono(dy_chk), dsr_chk)
+                dy_m = _to_mono(dy_chk)
+                sib_post = analyze_sibilance_and_breath(dy_m, dsr_chk)
                 if sib_post.get("measured"):
                     post_dsp_sib_crest_db = float(sib_post["sibilance_crest_db"])
                     orig_sib = (profile.get("sibilance_breath_profile") or {}).get("sibilance_crest_db")
                     if orig_sib is not None:
                         post_dsp_sib_delta_db = round(post_dsp_sib_crest_db - float(orig_sib), 2)
+                if ctx.clean_vocals_wav.is_file() and len(dy_m) >= 4096 and dsr_chk >= 10000:
+                    def _fat_2k_4k2(y_arr, rate: int) -> float:
+                        n_fft_f, hop_f = 4096, 1024
+                        nf_f = max(1, (len(y_arr) - n_fft_f) // hop_f)
+                        fr = np.lib.stride_tricks.as_strided(
+                            y_arr,
+                            shape=(nf_f, n_fft_f),
+                            strides=(y_arr.strides[0] * hop_f, y_arr.strides[0]),
+                        )
+                        rf = np.sqrt(np.mean(fr ** 2, axis=1) + 1e-12)
+                        af = rf >= max(float(np.percentile(rf, 85)) * 0.15, 0.01)
+                        if int(af.sum()) < 3:
+                            af = np.ones(nf_f, dtype=bool)
+                        wf = np.hanning(n_fft_f).astype(np.float32)
+                        psd = np.mean(np.abs(np.fft.rfft(fr[af] * wf[None, :], axis=1)) ** 2, axis=0)
+                        fq = np.fft.rfftfreq(n_fft_f, d=1.0 / rate)
+                        ef = float(np.sum(psd[(fq >= 2000.0) & (fq <= 4200.0)])) + 1e-12
+                        eb = float(np.sum(psd[(fq >= 350.0) & (fq <= 1800.0)])) + 1e-12
+                        return round(10.0 * float(np.log10(ef / eb)), 2)
+
+                    oy_f, osr_f = sf.read(str(ctx.clean_vocals_wav), dtype="float32")
+                    post_dsp_fatigue_2k_4k2_delta_db = round(_fat_2k_4k2(dy_m, dsr_chk) - _fat_2k_4k2(_to_mono(oy_f), osr_f), 2)
             except Exception:
                 pass
         if dry_p and dry_p.is_file() and voc_p.is_file() and dry_p.resolve() != voc_p.resolve():
@@ -529,6 +553,20 @@ class MixReferenceAuditor(AuditorPlugin):
                     "spans": [],
                 }
             )
+        if post_dsp_fatigue_2k_4k2_delta_db is not None and post_dsp_fatigue_2k_4k2_delta_db > 2.8:
+            warnings.append(
+                f"混音后人声 2.0-4.2kHz 听觉疲劳区高出原唱 {post_dsp_fatigue_2k_4k2_delta_db:+.2f} dB，存在刮耳/贴图感风险，建议降低 presence_db 并确保 parallel_vocal_crush.lp_hz <= 1600Hz"
+            )
+            repair_hints.append(
+                {
+                    "param_path": "mix.vocal_chain[vocal_eq_dynamics].presence_db",
+                    "action": "decrease",
+                    "suggested_delta": round(max(-2.5, -(post_dsp_fatigue_2k_4k2_delta_db - 2.0)), 2),
+                    "bounds": [-4.0, 0.5],
+                    "reason": f"混音后 2.0-4.2kHz 窄带听觉疲劳偏移 {post_dsp_fatigue_2k_4k2_delta_db:+.2f} dB",
+                    "spans": [],
+                }
+            )
         if masking_300_5000_db is not None and masking_300_5000_db < -6.5:
             warnings.append(
                 f"300-5000Hz 中频人声相对伴奏过低 ({masking_300_5000_db:+.2f} dB < -6.5 dB)，人声存在被伴奏淹没风险"
@@ -566,5 +604,6 @@ class MixReferenceAuditor(AuditorPlugin):
                 "masking_measured_post_carve": masking_used_carved,
                 "post_dsp_sibilance_crest_db": post_dsp_sib_crest_db,
                 "post_dsp_sibilance_delta_db": post_dsp_sib_delta_db,
+                "post_dsp_fatigue_2k_4k2_delta_db": post_dsp_fatigue_2k_4k2_delta_db,
             },
         }

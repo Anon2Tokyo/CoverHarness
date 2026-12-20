@@ -839,9 +839,9 @@ class BreathControllerNode(DspNodePlugin):
 
 @DSP_NODES.register("parallel_vocal_crush")
 class ParallelVocalCrushNode(DspNodePlugin):
-    """录音室并行重压缩 + 偶次谐波增厚节点（1176 风格中低频胸声支撑，零相位带通防梳状滤波，按曲风按需开启）"""
+    """录音室并行重压缩 + 胸声谐波增厚节点（1176 风格 180-1600Hz 零相位带通防梳状滤波，严避 2k-5kHz AI 金属毛刺区）"""
 
-    description = "并行重压缩与谐波增厚 (hp_hz/lp_hz/threshold_db/ratio/drive/mix)，专治大副歌单薄与偏素"
+    description = "中低频胸声并行重压缩增厚 (默认 180-1600Hz / drive=1.25 / mix=0.12)，严避 2k-5kHz 毛刺雷区"
 
     def process(self, ctx: JobContext, inputs: Dict[str, Any], params: Dict[str, Any]) -> Dict[str, Any]:
         import numpy as np
@@ -851,19 +851,19 @@ class ParallelVocalCrushNode(DspNodePlugin):
         in_wav = Path(inputs["vocal_wav"])
         out_wav = ctx.job_dir / f"dsp_{inputs.get('_step_idx', 0):02d}_parallel_crush.wav"
 
-        mix = max(0.0, min(1.0, float(params.get("mix", 0.15))))
+        mix = max(0.0, min(1.0, float(params.get("mix", 0.12))))
         if mix <= 0.001:
             shutil.copy2(in_wav, out_wav)
             return {**inputs, "vocal_wav": out_wav}
 
         hp_hz = max(40.0, float(params.get("hp_hz", 180.0)))
-        lp_hz = float(params.get("lp_hz", 4500.0))
+        lp_hz = float(params.get("lp_hz", 1600.0))
         threshold_db = float(params.get("threshold_db", -24.0))
         ratio = max(1.0, float(params.get("ratio", 6.0)))
         attack_ms = max(0.5, float(params.get("attack_ms", 4.0)))
         release_ms = max(15.0, float(params.get("release_ms", 85.0)))
-        drive = max(1.0, float(params.get("drive", 1.75)))
-        bias = float(params.get("bias", 0.08))
+        drive = max(1.0, float(params.get("drive", 1.25)))
+        bias = float(params.get("bias", 0.05))
         oversample = int(params.get("oversample", 2))
         makeup_db = float(params.get("makeup_db", 6.0))
 
