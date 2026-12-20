@@ -285,3 +285,59 @@
     - 写入 Seed-VC 高音长音 `cfg_rate` 安全区间（`0.62–0.68`）、禁止 `2k–4.5kHz` 级联过载、单变量克制调优等通用调参红线。
 - [x] **M12.3 验收与全量回归单测**
   - 新增 M12 单元测试验证单曲模式、A/B 随机脱敏模式与 CLI 参数解析，确保全量回归测试 100% 通过。
+
+---
+
+# CoverHarness V4.0「科学推理桥接 + 心理声学级 DSP」升级计划（M13–M16）
+
+> **核心目标**：针对真实人耳听评与源码级根因定位的 4 大通用物理瓶颈（多参考切换「切人格」断层、高音长音 RMVPE 机械微抖动、高潮段人声与失真吉他/镲片高频打架与刺耳共振、高音快字清辅音发糊与轻唱尾声齿音漏网），落地全歌全角色 100% 通用且纯正收益的科学架构升级。
+
+---
+
+## M13：自托管 Seed-VC 科学推理桥接（`Anchored Style SLERP` + `浊音内生理 F0 净化` + 大窗口无接缝）
+
+- [ ] **M13.1 新增自托管推理桥接 `src/coverharness/converters/seedvc_bridge.py`（零修改上游 Seed-VC 源码）**
+  - 改动：
+    - **Anchored Style SLERP（核心声纹球面插值锚定）**：支持 `--anchor-refs` 与 `--style-blend-alpha`（默认 `0.45`），将角色多档纯净参考的 CAM++ 说话人向量计算单位球面质心 $s_{\text{anchor}}$，并与当前桶声纹向量 $s_{\text{bucket}}$ 做球面插值（保留 L2 范数尺度）；保持各桶 `mel2/prompt_condition` 负责气声/强混闭合度跨度，同时锁死核心声纹骨相，彻底消除多参考路由的“切人格”断层。
+    - **浊音内生理 F0 净化（Physiological Voiced-Island F0 Filter）**：基于 Sundberg 生理颤音研究与 *VibE-SVC (2025/2026)*，仅在连续浊音岛（`F0 > 1 Hz`）内部做单帧次谐波离群尖刺修复（> 1.5 半音孤立跳刺）与零相位生理低通滤波（默认截止 `9.5 Hz`）——100% 完整保留 4.5–7.5 Hz 真人自然颤音，精准滤除 > 11 Hz 的 RMVPE 跟踪机械微抖动，绝不跨清音/静音边界串扰。
+    - **窗口重叠与桶间拼接升级**：支持 `--overlap-frame-len`（默认 `32` 帧 ≈ 371ms，原版 16 帧），在 `seed_vc.py` 中接入桥接调用与更顺滑的桶间交叉淡化（默认 `0.14s`），同步更新 `recipe.py` 参数模板。
+- [ ] **M13.2 验收与单测**
+  - 在 `tests/test_harness_core.py` 新增 M13 纯 CPU 单元测试：验证 SLERP 边界与范数保持、生理 F0 滤波对 6Hz 真人颤音振幅保真 > 92% 且对 22Hz 机械微抖动衰减 > 75%、单帧八度尖刺完全消除、清音边界 0 串扰。
+
+---
+
+## M14：干声精细修复三大升级（`dynamic_resonance_tamer` + `unvoiced_consonant_clarity` + 相对门限 `dynamic_deesser`）
+
+- [ ] **M14.1 升级 `dynamic_deesser` 为「音量无关·相对能量比门限」**
+  - 文件：`src/coverharness/dsp/vocal_nodes.py`、`src/coverharness/recipe.py`
+  - 改动：新增 `threshold_mode`（`"hybrid" | "relative" | "absolute"`，默认 `"hybrid"`）与 `relative_threshold_db`（默认 `-11.5 dB`）+ `noise_floor_db`（默认 `-52.0 dB`），按 `sib_rms / broadband_rms` 动态识别齿音，彻底修复 `-30 ~ -36 dBFS` 尾声轻唱中齿音漏网的 Bug。
+- [ ] **M14.2 新增 `dynamic_resonance_tamer`（Soothe2 / DyERS 原理自适应频谱共振抑制）**
+  - 文件：`src/coverharness/dsp/vocal_nodes.py`、`src/coverharness/dsp/__init__.py`、`src/coverharness/recipe.py`
+  - 改动：在 44.1kHz 零相位 WOLA STFT 中，于目标疲劳带（默认 `2000–6200 Hz`）基于 ERB 局部包络差分仅捕捉高出局部频谱包络的针状刺耳共振峰与声码器金属颗粒，经 Attack/Release 时间平滑动态衰减（保留原始相位），柔化听觉疲劳而不损摇滚撕裂张力。
+- [ ] **M14.3 新增 `unvoiced_consonant_clarity`（清辅音高频瞬态保护）**
+  - 文件：`src/coverharness/dsp/vocal_nodes.py`、`src/coverharness/dsp/__init__.py`、`src/coverharness/recipe.py`
+  - 改动：依据清浊音非周期通道解耦原则，仅在原干声严格判定为纯清辅音（低周期自相关 + 高 ZCR + 高低频能量比 > 阈值，绝不触碰浊音/元音）的短瞬态窗内，对转换干声 `3.2–8.8 kHz` 清晰度包络做极克制微补偿/微回注，根治高音快字辅音发糊且零泄露原唱声纹。
+- [ ] **M14.4 验收与单测**
+  - 新增 M14 纯 CPU 单元测试验证：轻唱 `-34 dBFS` 嘶声触发相对门限 de-esser；窄带 3.5kHz 尖峰被 `dynamic_resonance_tamer` 精准压制而宽带平稳谱几乎不受影响；`unvoiced_consonant_clarity` 对浊音正弦波 0 修改、仅提升纯清音高频瞬态。
+
+---
+
+## M15：ERB 多频段 M/S 频谱解掩蔽混音（`spectral_unmask_mix`）+ 审计打磨 + 文档同步
+
+- [ ] **M15.1 新增 `spectral_unmask_mix`（Trackspacer 原理的 ERB 28 带 M/S 频谱侧链避让）**
+  - 文件：`src/coverharness/dsp/mix_nodes.py`、`src/coverharness/dsp/__init__.py`、`src/coverharness/recipe.py`
+  - 改动：在 44.1kHz 零相位 WOLA STFT 中将伴奏拆分为 Mid / Side 通道，使用 ERB 心理声学三角滤波器组追踪人声实时频谱包络，对 **Mid 通道（280–7500Hz 深让位）** 与 **Side 通道（1800–7500Hz 失真吉他/镲片碰撞区轻让位）** 施加平滑时间包络动态避让，保留原相位与低频厚度/立体声宽度，彻底终结高潮高频打架。
+- [ ] **M15.2 引擎感知审计小修与 `SKILL.md` 同步**
+  - 文件：`src/coverharness/auditors/pitch_auditor.py`、`skills/coverharness/SKILL.md`
+  - 改动：完善 `pitch_f0_auditor` 的 `seed_vc` 引擎感知建议；在 `SKILL.md` 写入 V4.0 全套科学桥接、共振抑制、清音清晰度、相对去齿音与 ERB 频谱解掩蔽 SOP。
+- [ ] **M15.3 验收与单测**
+  - 新增 M15 纯 CPU 单元测试：验证人声 3kHz 发声时精准压低伴奏 3kHz 同时 150Hz 低频零损伤，Side 通道低频 0 损伤且高频碰撞区正确让位；跑通全量单元测试。
+
+---
+
+## M16：Nina《泡沫》V4.0 端到端实测 + 零上下文盲听 A/B PK（V4.0 vs V3.2）
+
+- [ ] **M16.1 运行 V4.0 端到端转换与混音并过全套客观审计**
+  - 在 `workspace/paomo_nina_v40/` 编写 V4.0 `recipe.json` 启用全部 M13–M15 新特性，通过 `vocal_audit.json` 与 `mix_audit.json`。
+- [ ] **M16.2 `coverharness blind-pack --mode ab_blind` 随机盲听 PK 现役冠军 V3.2**
+  - 切出覆盖 0:57、2:02、2:34–2:55、2:58–3:30、3:56–4:25 的高危盲审包，由零上下文 `blind-audio-critic` 亲耳裁决；仅在明确击败 V3.2 且四项硬伤实质改善后交付。
