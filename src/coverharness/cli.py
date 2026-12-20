@@ -19,7 +19,7 @@ import argparse
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from .character import list_characters, load_character_profile, profile_character_audio
+from .character import extract_character_refs, list_characters, load_character_profile, profile_character_audio
 from .converters.stitch import apply_convert_span_overrides, build_pitch_schedule, patch_audio_span
 from .env import OUTPUT_DIR, WORKSPACE_DIR, log_banner, resolve_ffmpeg, sanitize_filename
 from .interfaces import JobContext
@@ -225,6 +225,20 @@ def cmd_profile_character(args: argparse.Namespace) -> None:
     ap = profile_character_audio(character=args.character, char_dir=char_dir, save=not args.dry_run)
     log_banner(f"角色声学建档完成: {args.character} ({'dry-run' if args.dry_run else '已写入 metadata.json'})")
     print(json.dumps(ap, ensure_ascii=False, indent=2))
+
+
+def cmd_extract_refs(args: argparse.Namespace) -> None:
+    char_dir = Path(args.char_dir) if args.char_dir else None
+    res = extract_character_refs(
+        character=args.character,
+        input_dir=Path(args.input_dir),
+        char_dir=char_dir,
+        clip_sec=float(args.clip_sec),
+        step_sec=float(args.step_sec),
+        save=not args.dry_run,
+    )
+    log_banner(f"角色四象限参考干声提取完成: {args.character} ({'dry-run' if args.dry_run else '已导出并建档'})")
+    print(json.dumps(res, ensure_ascii=False, indent=2))
 
 
 def _run_vocal_audits(
@@ -811,6 +825,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_pc.add_argument("--char-dir", default=None, help="可选自定义角色目录（默认 models/<character>/）")
     p_pc.add_argument("--dry-run", action="store_true", help="仅打印建档结果，不写回 metadata.json")
     p_pc.set_defaults(func=cmd_profile_character)
+
+    p_er = sub.add_parser("extract-refs", help="按角色自身 F0×H1-H2 四象限自动切分五档标准参考干声并建档")
+    p_er.add_argument("--character", required=True, help="目标角色名")
+    p_er.add_argument("--input-dir", required=True, help="已分离干声目录（含 clean_vocals.wav）或纯人声音频目录")
+    p_er.add_argument("--char-dir", default=None, help="可选自定义角色输出目录（默认 models/<character>/）")
+    p_er.add_argument("--clip-sec", type=float, default=10.0, help="单条参考干声时长（秒，默认 10.0）")
+    p_er.add_argument("--step-sec", type=float, default=2.0, help="滑窗扫描步长（秒，默认 2.0）")
+    p_er.add_argument("--dry-run", action="store_true", help="仅预览筛选结果，不写出文件")
+    p_er.set_defaults(func=cmd_extract_refs)
 
     p_conv = sub.add_parser("convert", help="Stage 2: 按 recipe.json 执行音色转换 + 干声质检")
     p_conv.add_argument("--job-dir", required=True, help="工作目录")

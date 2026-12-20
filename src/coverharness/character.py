@@ -325,3 +325,325 @@ def profile_character_audio(
 
     return acoustic_profile
 
+
+def extract_character_refs(
+    character: str,
+    input_dir: Path,
+    char_dir: Optional[Path] = None,
+    clip_sec: float = 10.0,
+    step_sec: float = 2.0,
+    save: bool = True,
+) -> Dict[str, Any]:
+    """
+    全自动按【角色自身 F0 分位数 × 声带闭合度 (H1-H2) 四象限】从干声目录中提取最干净独唱参考片段：
+      - 支持扫描 prep 产出的子目录（含 clean_vocals.wav + 可选 backing_vocals.wav / instrumental.wav）
+        或任意纯人声 .wav/.flac 目录
+      - 自动核验高独唱信噪比（若存在和声/伴奏轨）与高有效歌唱占比
+      - 自动导出 ref_soft / ref_mid / ref_default / ref_belt / ref_high（65Hz 零相位高通、-1.5dBFS 归一、25ms 余弦淡入淡出）
+      - 自动非破坏性更新 metadata.json["refs"] 并联动执行 profile_character_audio
+    """
+    import math
+
+    import librosa
+    import numpy as np
+    import soundfile as sf
+    from scipy.signal import butter, sosfiltfilt
+
+    from .analyzers.features import analyze_vocal_effort
+    from .f0 import extract_f0_contour
+
+    in_root = Path(input_dir).expanduser().resolve()
+    if not in_root.is_dir():
+        raise FileNotFoundError(f"输入素材目录不存在: {in_root}")
+
+    cdir = Path(char_dir).expanduser().resolve() if char_dir is not None else (MODELS_DIR / character).resolve()
+    cdir.mkdir(parents=True, exist_ok=True)
+
+    # 1. 发现所有候选人声文件
+    vocal_files = sorted(in_root.rglob("clean_vocals.wav"))
+    if not vocal_files:
+        skip_tokens = ("instrumental", "backing", "reverb", "01_input", "inst_", "aspiration")
+        vocal_files = [
+            p
+            for p in sorted(list(in_root.rglob("*.wav")) + list(in_root.rglob("*.flac")))
+            if not any(tok in p.stem.lower() for tok in skip_tokens)
+        ]
+    if not vocal_files:
+        raise FileNotFoundError(f"目录 {in_root} 下未找到可供提取参考干声的音频文件")
+
+    def _safe_db(val: float) -> float:
+        return 20.0 * math.log10(max(val, 1e-9))
+
+    target_sr = 44100
+    f0_frame_sec = 512.0 / 22050.0
+    candidates: List[Dict[str, Any]] = []
+
+    for vf in vocal_files:
+        y, sr = sf.read(str(vf), dtype="float32")
+        if y.size == 0:
+            continue
+        if sr != target_sr:
+            if y.ndim == 1:
+                y = librosa.resample(y, orig_sr=sr, target_sr=target_sr)
+            else:
+                y = np.stack([librosa.resample(y[:, c], orig_sr=sr, target_sr=target_sr) for c in range(y.shape[1])], axis=1)
+            sr = target_sr
+        ym = y.mean(axis=1).astype(np.float32) if y.ndim > 1 else y.astype(np.float32)
+        dur = len(ym) / float(sr)
+        if dur < min(clip_sec, 3.0):
+            continue
+        eff_clip = min(float(clip_sec), dur)
+
+        # 检查同目录是否配有和声与伴奏轨用于独唱纯净度加权
+        bg_m = None
+        inst_m = None
+        bg_p = vf.parent / "backing_vocals.wav"
+        if bg_p.is_file():
+            by, bsr = sf.read(str(bg_p), dtype="float32")
+            bm = by.mean(axis=1).astype(np.float32) if by.ndim > 1 else by.astype(np.float32)
+            bg_m = librosa.resample(bm, orig_sr=bsr, target_sr=sr) if bsr != sr else bm
+        for inst_name in ("instrumental_base.wav", "instrumental.wav"):
+            ip = vf.parent / inst_name
+            if ip.is_file():
+                iy, isr = sf.read(str(ip), dtype="float32")
+                im = iy.mean(axis=1).astype(np.float32) if iy.ndim > 1 else iy.astype(np.float32)
+                inst_m = librosa.resample(im, orig_sr=isr, target_sr=sr) if isr != sr else im
+                break
+
+        y22 = librosa.resample(ym, orig_sr=sr, target_sr=22050)
+        rms22 = librosa.feature.rms(y=y22, frame_length=2048, hop_length=512)[0]
+        f0, _conf, _be = extract_f0_contour(ym, sr=sr, fmin=70.0, fmax=1150.0, hop_length=512, target_sr=22050)
+        nf = min(len(rms22), len(f0))
+        rms22, f0 = rms22[:nf], f0[:nf]
+        rms_th = max(float(np.percentile(rms22, 90)) * 0.14, 0.01) if nf else 0.01
+        voiced = (rms22 >= rms_th) & np.isfinite(f0) & (f0 >= 75.0) & (f0 <= 1100.0)
+
+        win_n = int(round(eff_clip * sr))
+        step_n = max(1, int(round(max(step_sec, 0.5) * sr)))
+        starts = list(range(0, max(1, len(ym) - win_n + 1), step_n))
+        for s0 in starts:
+            e0 = min(len(ym), s0 + win_n)
+            s_sec = s0 / float(sr)
+            e_sec = e0 / float(sr)
+            seg_m = ym[s0:e0]
+            hop_a = max(1, int(sr * 0.02))
+            n_ab = len(seg_m) // hop_a
+            if n_ab < 5:
+                continue
+            ab_rms = np.sqrt(np.mean(seg_m[: n_ab * hop_a].reshape(n_ab, hop_a) ** 2, axis=1) + 1e-12)
+            active_ratio = float(np.mean(ab_rms >= 0.015))
+            if active_ratio < 0.45:
+                continue
+
+            fi0 = max(0, int(round(s_sec / f0_frame_sec)))
+            fi1 = min(nf, int(round(e_sec / f0_frame_sec)))
+            vf0 = f0[fi0:fi1][voiced[fi0:fi1]]
+            if len(vf0) < 8:
+                continue
+
+            eff = analyze_vocal_effort(seg_m, sr, f0_hz=f0[fi0:fi1], voiced_mask=voiced[fi0:fi1], frame_sec=f0_frame_sec)
+            if not eff.get("measured"):
+                continue
+
+            v_rms = float(np.sqrt(np.mean(seg_m ** 2))) + 1e-9
+            solo_db = 30.0
+            if bg_m is not None and e0 <= len(bg_m):
+                b_rms = float(np.sqrt(np.mean(bg_m[s0:e0] ** 2))) + 1e-9
+                solo_db = _safe_db(v_rms) - _safe_db(b_rms)
+            vi_db = 6.0
+            if inst_m is not None and e0 <= len(inst_m):
+                i_rms = float(np.sqrt(np.mean(inst_m[s0:e0] ** 2))) + 1e-9
+                vi_db = _safe_db(v_rms) - _safe_db(i_rms)
+
+            hnr = float(eff.get("hnr_db") or 8.0)
+            h12 = float(eff.get("h1_h2_db") if eff.get("h1_h2_db") is not None else 2.0)
+            tilt = float(eff.get("spectral_tilt_db_per_oct") or -6.0)
+            p50 = float(np.percentile(vf0, 50))
+            p90 = float(np.percentile(vf0, 90))
+
+            # 综合独唱洁净度基础分
+            clean_score = (
+                min(solo_db, 35.0) * 0.12
+                + max(-10.0, min(vi_db, 15.0)) * 0.12
+                + active_ratio * 2.5
+                + min(max(hnr, 0.0), 20.0) * 0.08
+            )
+            candidates.append(
+                {
+                    "file": vf,
+                    "start_sec": round(s_sec, 2),
+                    "end_sec": round(e_sec, 2),
+                    "s0": s0,
+                    "e0": e0,
+                    "f0_p50_hz": p50,
+                    "f0_p90_hz": p90,
+                    "h1_h2_db": h12,
+                    "spectral_tilt_db_per_oct": tilt,
+                    "hnr_db": hnr,
+                    "active_ratio": round(active_ratio, 3),
+                    "solo_margin_db": round(solo_db, 1),
+                    "vi_margin_db": round(vi_db, 1),
+                    "clean_score": clean_score,
+                }
+            )
+
+    if not candidates:
+        raise RuntimeError(f"在 {in_root} 中未找到满足有效歌唱时长与基频条件的候选窗口")
+
+    # 2. 按角色自身分布自适应分位数进行四象限精选（男女高/低音全角色自适应）
+    f0_p50s = np.array([c["f0_p50_hz"] for c in candidates], dtype=np.float64)
+    f0_p90s = np.array([c["f0_p90_hz"] for c in candidates], dtype=np.float64)
+    h12s = np.array([c["h1_h2_db"] for c in candidates], dtype=np.float64)
+    tilts = np.array([c["spectral_tilt_db_per_oct"] for c in candidates], dtype=np.float64)
+
+    f0_q25, f0_q50, f0_q70 = float(np.percentile(f0_p50s, 25)), float(np.percentile(f0_p50s, 50)), float(np.percentile(f0_p50s, 70))
+    f0_span = max(float(np.percentile(f0_p50s, 90) - np.percentile(f0_p50s, 10)), 25.0)
+    h12_q50 = float(np.percentile(h12s, 50))
+    h12_span = max(float(np.percentile(h12s, 90) - np.percentile(h12s, 10)), 4.0)
+    tilt_span = max(float(np.percentile(tilts, 90) - np.percentile(tilts, 10)), 2.0)
+
+    def _overlaps_picked(cand: Dict[str, Any], picked: List[Dict[str, Any]]) -> bool:
+        for p in picked:
+            if p["file"] == cand["file"] and min(cand["end_sec"], p["end_sec"]) - max(cand["start_sec"], p["start_sec"]) > 2.0:
+                return True
+        return False
+
+    def _pick(score_fn, picked: List[Dict[str, Any]]) -> Dict[str, Any]:
+        non_ov = [c for c in candidates if not _overlaps_picked(c, picked)]
+        pool = non_ov if non_ov else candidates
+        return max(pool, key=score_fn)
+
+    picked_list: List[Dict[str, Any]] = []
+    selected: Dict[str, Dict[str, Any]] = {}
+
+    # soft: 低中音区 + 最高 H1-H2（最柔和气声/自然轻唱）+ 高纯净度
+    selected["soft"] = _pick(
+        lambda c: c["clean_score"]
+        + ((c["h1_h2_db"] - h12_q50) / h12_span) * 3.2
+        - (max(0.0, c["f0_p50_hz"] - f0_q25) / f0_span) * 2.2,
+        picked_list,
+    )
+    picked_list.append(selected["soft"])
+
+    # belt: 中高音区 + 最低 H1-H2（最强声带闭合爆发）+ 平坦频谱倾斜
+    selected["belt"] = _pick(
+        lambda c: c["clean_score"]
+        - ((c["h1_h2_db"] - h12_q50) / h12_span) * 3.2
+        + ((c["f0_p50_hz"] - f0_q50) / f0_span) * 1.8
+        + ((c["spectral_tilt_db_per_oct"] - float(np.median(tilts))) / tilt_span) * 1.2,
+        picked_list,
+    )
+    picked_list.append(selected["belt"])
+
+    # high: 最高 F0 P90 / P50 清晰高音锚点（防高音向上外推发薄）
+    f90_q50 = float(np.percentile(f0_p90s, 50))
+    f90_span = max(float(np.percentile(f0_p90s, 90) - np.percentile(f0_p90s, 10)), 30.0)
+    selected["high"] = _pick(
+        lambda c: c["clean_score"]
+        + ((c["f0_p90_hz"] - f90_q50) / f90_span) * 3.5
+        + ((c["f0_p50_hz"] - f0_q50) / f0_span) * 1.8,
+        picked_list,
+    )
+    picked_list.append(selected["high"])
+
+    # mid: 中间音区 + 平衡闭合度 + 最高清晰度 (HNR)
+    selected["mid"] = _pick(
+        lambda c: c["clean_score"]
+        - abs(c["f0_p50_hz"] - f0_q50) / f0_span * 2.2
+        - abs(c["h1_h2_db"] - h12_q50) / h12_span * 1.5
+        + min(c["hnr_db"], 20.0) * 0.12,
+        picked_list,
+    )
+    picked_list.append(selected["mid"])
+
+    # default: 标志性代表音色（中高音核心区 f0_q70 + 高纯净度 + 高活跃度）
+    selected["default"] = _pick(
+        lambda c: c["clean_score"] * 1.25
+        - abs(c["f0_p50_hz"] - f0_q70) / f0_span * 1.6,
+        picked_list,
+    )
+
+    # 3. 导出标准化参考音频（65Hz 零相位高通 + -1.5 dBFS 峰值归一 + 25ms 余弦淡入淡出）
+    sos_hp = butter(2, 65.0 / (0.5 * target_sr), btype="high", output="sos")
+    target_peak = float(10.0 ** (-1.5 / 20.0))
+    exported_summary: Dict[str, Any] = {}
+    new_refs_map: Dict[str, str] = {}
+
+    audio_cache: Dict[Path, Any] = {}
+    for slot, cand in selected.items():
+        vf = cand["file"]
+        if vf not in audio_cache:
+            raw_y, raw_sr = sf.read(str(vf), dtype="float32")
+            if raw_sr != target_sr:
+                if raw_y.ndim == 1:
+                    raw_y = librosa.resample(raw_y, orig_sr=raw_sr, target_sr=target_sr)
+                else:
+                    raw_y = np.stack(
+                        [librosa.resample(raw_y[:, c], orig_sr=raw_sr, target_sr=target_sr) for c in range(raw_y.shape[1])],
+                        axis=1,
+                    )
+            if raw_y.ndim == 1:
+                raw_y = np.stack([raw_y, raw_y], axis=1)
+            audio_cache[vf] = raw_y.astype(np.float32)
+
+        clip = audio_cache[vf][cand["s0"] : cand["e0"]].copy()
+        padlen = min(len(clip) - 1, 3 * (2 * len(sos_hp) + 1))
+        if len(clip) > padlen and padlen > 0:
+            clip = sosfiltfilt(sos_hp, clip.astype(np.float64), axis=0, padlen=padlen).astype(np.float32)
+        pk = float(np.max(np.abs(clip))) + 1e-9
+        clip = (clip * (target_peak / pk)).astype(np.float32)
+
+        fade_n = min(int(0.025 * target_sr), len(clip) // 4)
+        if fade_n > 1:
+            fi = 0.5 * (1.0 - np.cos(np.linspace(0.0, np.pi, fade_n, dtype=np.float32)))
+            clip[:fade_n] *= fi[:, None]
+            clip[-fade_n:] *= fi[::-1, None]
+
+        out_name = f"ref_{slot}.wav"
+        out_path = cdir / out_name
+        if save:
+            sf.write(str(out_path), clip, target_sr, subtype="PCM_16")
+        new_refs_map[slot] = out_name
+        exported_summary[slot] = {
+            "file": out_name,
+            "source_file": str(vf.name),
+            "source_parent": str(vf.parent.name),
+            "start_sec": cand["start_sec"],
+            "end_sec": cand["end_sec"],
+            "f0_p50_hz": round(cand["f0_p50_hz"], 1),
+            "f0_p90_hz": round(cand["f0_p90_hz"], 1),
+            "h1_h2_db": round(cand["h1_h2_db"], 2),
+            "hnr_db": round(cand["hnr_db"], 2),
+            "solo_margin_db": cand["solo_margin_db"],
+            "vi_margin_db": cand["vi_margin_db"],
+        }
+
+    # 4. 非破坏性更新 metadata.json 并联动执行 profile_character_audio
+    meta_path = cdir / "metadata.json"
+    raw_meta: Dict[str, Any] = json.loads(meta_path.read_text(encoding="utf-8-sig")) if meta_path.is_file() else {}
+    meta = normalize_character_profile(raw_meta, character=character)
+    merged_refs = dict(meta.get("refs") or {})
+    merged_refs.update(new_refs_map)
+    meta["refs"] = merged_refs
+    engines = list(meta.get("available_engines") or [])
+    if "seed_vc" not in engines:
+        engines.append("seed_vc")
+    meta["available_engines"] = engines
+
+    acoustic_profile = None
+    if save:
+        to_save = {k: v for k, v in meta.items() if k != "_char_dir"}
+        meta_path.write_text(json.dumps(to_save, ensure_ascii=False, indent=2), encoding="utf-8")
+        acoustic_profile = profile_character_audio(character=character, char_dir=cdir, save=True)
+
+    return {
+        "character": character,
+        "char_dir": str(cdir),
+        "scanned_files": len(vocal_files),
+        "scanned_windows": len(candidates),
+        "saved": save,
+        "extracted_refs": exported_summary,
+        "acoustic_profile_updated": acoustic_profile is not None,
+    }
+
+

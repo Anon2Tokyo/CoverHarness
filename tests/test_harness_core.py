@@ -1482,6 +1482,60 @@ def test_m9_multi_ref_similarity_and_engine_aware_hints(tmp_path: Path):
         assert "crepe" not in json.dumps(h) and "index_rate" not in json.dumps(h), f"Seed-VC 八度跳变建议不应含 RVC 字段: {h}"
 
 
+def test_m10_extract_refs_cli_and_four_quadrant_selection(tmp_path: Path):
+    from coverharness.character import extract_character_refs
+    from coverharness.cli import build_parser
+
+    sr = 44100
+    dur = 12.0
+    t = np.linspace(0.0, dur, int(sr * dur), endpoint=False, dtype=np.float32)
+
+    # 准备 3 条差异明显的干声素材（低音轻柔 / 中音平衡 / 高音强谐波爆发）
+    stems_dir = tmp_path / "stems"
+    d1, d2, d3 = stems_dir / "song_soft", stems_dir / "song_mid", stems_dir / "song_belt"
+    for d in (d1, d2, d3):
+        d.mkdir(parents=True)
+
+    y_soft = (0.12 * np.sin(2.0 * np.pi * 240.0 * t) + 0.015 * np.sin(2.0 * np.pi * 480.0 * t)).astype(np.float32)
+    y_mid = (0.18 * np.sin(2.0 * np.pi * 360.0 * t) + 0.10 * np.sin(2.0 * np.pi * 720.0 * t) + 0.05 * np.sin(2.0 * np.pi * 1080.0 * t)).astype(np.float32)
+    y_belt = (
+        0.16 * np.sin(2.0 * np.pi * 520.0 * t)
+        + 0.24 * np.sin(2.0 * np.pi * 1040.0 * t)
+        + 0.18 * np.sin(2.0 * np.pi * 1560.0 * t)
+        + 0.12 * np.sin(2.0 * np.pi * 2080.0 * t)
+    ).astype(np.float32)
+    sf.write(str(d1 / "clean_vocals.wav"), y_soft, sr, subtype="FLOAT")
+    sf.write(str(d2 / "clean_vocals.wav"), y_mid, sr, subtype="FLOAT")
+    sf.write(str(d3 / "clean_vocals.wav"), y_belt, sr, subtype="FLOAT")
+
+    char_dir = tmp_path / "char_m10"
+    res = extract_character_refs(
+        character="char_m10",
+        input_dir=stems_dir,
+        char_dir=char_dir,
+        clip_sec=4.0,
+        step_sec=2.0,
+        save=True,
+    )
+    assert res["scanned_files"] == 3 and res["acoustic_profile_updated"] is True
+    for slot in ("soft", "mid", "default", "belt", "high"):
+        assert (char_dir / f"ref_{slot}.wav").is_file()
+    assert res["extracted_refs"]["soft"]["source_parent"] == "song_soft"
+    assert res["extracted_refs"]["belt"]["source_parent"] == "song_belt"
+    assert res["extracted_refs"]["high"]["source_parent"] == "song_belt"
+
+    saved_meta = json.loads((char_dir / "metadata.json").read_text(encoding="utf-8"))
+    assert "seed_vc" in saved_meta["available_engines"]
+    assert saved_meta["acoustic_profile"]["measured"] is True
+    assert saved_meta["acoustic_profile"]["profiled_refs_count"] == 5
+
+    # 验证 CLI 子命令解析
+    parser = build_parser()
+    args = parser.parse_args(["extract-refs", "--character", "char_m10", "--input-dir", str(stems_dir), "--dry-run"])
+    assert args.command == "extract-refs" and args.dry_run is True
+
+
+
 
 
 

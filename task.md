@@ -24,7 +24,7 @@
 | **M7** | 可选并行压缩增厚节点 `parallel_vocal_crush` | 1176 风格中低频并行重压 + 偶次谐波增厚，按曲风按需开关，零抒情歌副作用 | `[x] 已完成` |
 | **M8** | 跨性别八度解耦与和声多声部防劈音诊断 | 自动计算男↔女高/低八度伴奏无损解耦方案，量化和声多声部转换风险 | `[x] 已完成` |
 | **M9** | 多参考声纹审计与引擎感知修复闭环 | 按段对齐实际参考干声消除误报；全部审计器精准感知 `seed_vc` vs `rvc_v2` | `[x] 已完成` |
-| **M10** | 全自动参考提取 `extract-refs` + 文档与回归测试 | 一键从角色无损素材按 F0×H1-H2 四象限切出四档参考，补齐单测与 `SKILL.md` | `[ ] 待开始` |
+| **M10** | 全自动参考提取 `extract-refs` + 文档与回归测试 | 一键从角色无损素材按 F0×H1-H2 四象限切出四档参考，补齐单测与 `SKILL.md` | `[x] 已完成` |
 
 ---
 
@@ -230,12 +230,12 @@
 
 ## M10：全自动四象限参考提取 CLI（`extract-refs`）+ 文档与全量回归
 
-- [ ] **M10.1 新增 `coverharness extract-refs` CLI**
+- [x] **M10.1 新增 `coverharness extract-refs` CLI**
   - 文件：`src/coverharness/character.py`、`src/coverharness/cli.py`
   - 改动：
     - 扫描指定目录（支持已分离的 `clean_vocals.wav` 或任意音频文件目录，若存在配套 `instrumental.wav` 则自动核验低伴奏泄露与高独唱信噪比）；
     - 以 10s 滑窗筛选最干净独唱片段，按**该角色自身 F0 分布分位数 × `H1-H2` 闭合度四象限**自动挑出最优 `ref_soft.wav`、`ref_mid.wav`、`ref_default.wav`、`ref_belt.wav`、`ref_high.wav`（带 65Hz HPF、-1.5 dBFS 峰值归一、25ms 余弦淡入淡出）；
     - 自动非破坏性更新 `models/<CHAR>/metadata.json` 的 `refs` 并联动执行 `profile-character`。
-- [ ] **M10.2 同步 `SKILL.md` / `README` 与全量回归测试**
+- [x] **M10.2 同步 `SKILL.md` / `README` 与全量回归测试**
   - 文件：`skills/coverharness/SKILL.md`、`tests/test_harness_core.py`
   - 改动：更新 V3.1 全套 Agent 调参决策协议（双维路由、`parallel_vocal_crush` 开关条件、八度解耦、和声防劈音、多参考审计、`extract-refs` 工作流），跑通全量单元测试并逐阶段提交。
