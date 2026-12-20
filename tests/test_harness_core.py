@@ -1387,6 +1387,102 @@ def test_m8_octave_relief_and_harmony_polyphony_risk(tmp_path: Path):
     assert rep["harmony_profile"]["present"] is True and rep["harmony_profile"]["convert_harmony_safe"] is False
 
 
+def test_m9_multi_ref_similarity_and_engine_aware_hints(tmp_path: Path):
+    sr = 16000
+    dur = 4.0
+    t = np.linspace(0.0, dur, int(sr * dur), endpoint=False, dtype=np.float32)
+
+    # 1. 多参考声纹审计：前 2s (sparse) 声纹贴近 ref_soft（远离 ref_default），后 2s (dense) 贴近 ref_default
+    char_dir = tmp_path / "char_m9"
+    char_dir.mkdir()
+    ref_soft_y = (0.12 * np.sin(2.0 * np.pi * 260.0 * t[: sr * 2])).astype(np.float32)
+    ref_def_y = (0.28 * np.sin(2.0 * np.pi * 440.0 * t[: sr * 2])).astype(np.float32)
+    sf.write(str(char_dir / "ref_soft.wav"), ref_soft_y, sr, subtype="FLOAT")
+    sf.write(str(char_dir / "ref_default.wav"), ref_def_y, sr, subtype="FLOAT")
+
+    conv_y = np.concatenate([ref_soft_y, ref_def_y]).astype(np.float32)
+    conv_p = tmp_path / "m9_conv.wav"
+    sf.write(str(conv_p), conv_y, sr, subtype="FLOAT")
+
+    ctx = JobContext(job_dir=tmp_path, ffmpeg_bin="ffmpeg", ffprobe_bin="ffprobe")
+    ctx.song_profile_path.write_text(
+        json.dumps(
+            {
+                "structure": {
+                    "sections": [
+                        {"type": "sparse", "start_sec": 0.0, "end_sec": 2.0, "has_vocal": True},
+                        {"type": "dense", "start_sec": 2.0, "end_sec": 4.0, "has_vocal": True},
+                    ]
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Mock embedding：按信号 RMS 映射到正交向量（低幅=soft [1, 0], 高幅=default [0, 1]）
+    def _mock_embed(arr):
+        rms = float(np.sqrt(np.mean(arr ** 2)))
+        return np.array([1.0, 0.0], dtype=np.float32) if rms < 0.14 else np.array([0.0, 1.0], dtype=np.float32)
+
+    char_prof = {
+        "character": "char_m9",
+        "_char_dir": str(char_dir),
+        "refs": {"default": "ref_default.wav", "soft": "ref_soft.wav"},
+    }
+    sim_rep = AUDITORS.create("speaker_similarity_auditor").audit(
+        ctx,
+        {
+            "converted_wav": conv_p,
+            "character_profile": char_prof,
+            "engine": "seed_vc",
+            "convert_cfg": {"engine": "seed_vc", "params": {"ref_key": "default"}, "section_overrides": {"sparse": {"ref_key": "soft"}}},
+        },
+        {"min_cosine_similarity": 0.58, "_embed_fn": _mock_embed},
+    )
+    assert sim_rep["passed"] is True, f"多参考自适应审计应判 PASS，避免 sparse 误报: {sim_rep}"
+    assert sim_rep["metrics"]["section_matched_refs"]["sparse"] == "soft"
+    assert sim_rep["metrics"]["section_cosine_similarity"]["sparse"] > 0.95
+    assert sim_rep["metrics"]["section_vs_default_similarity"]["sparse"] < 0.1
+
+    # 2. Seed-VC 低分触发告警时，repair_hints 严禁出现 RVC 专属字段 index_rate / crepe
+    conv_bad_p = tmp_path / "m9_conv_bad.wav"
+    sf.write(str(conv_bad_p), (0.45 * np.sin(2.0 * np.pi * 500.0 * t)).astype(np.float32), sr, subtype="FLOAT")
+
+    def _mock_embed_bad(arr):
+        rms = float(np.sqrt(np.mean(arr ** 2)))
+        if rms > 0.26:
+            return np.array([0.1, 0.1, 0.99], dtype=np.float32)
+        return np.array([1.0, 0.0, 0.0], dtype=np.float32) if rms < 0.14 else np.array([0.0, 1.0, 0.0], dtype=np.float32)
+
+    sim_bad = AUDITORS.create("speaker_similarity_auditor").audit(
+        ctx,
+        {"converted_wav": conv_bad_p, "character_profile": char_prof, "engine": "seed_vc"},
+        {"min_cosine_similarity": 0.58, "_embed_fn": _mock_embed_bad},
+    )
+    assert sim_bad["passed"] is False and len(sim_bad["repair_hints"]) >= 1
+    for h in sim_bad["repair_hints"]:
+        assert "index_rate" not in h["param_path"], f"Seed-VC 修复建议不应含 index_rate: {h}"
+
+    # 3. PitchF0Auditor 对 seed_vc 引擎的八度跳变建议也不应含 index_rate / crepe
+    sr44 = 44100
+    t44 = np.linspace(0.0, 2.0, sr44 * 2, endpoint=False, dtype=np.float32)
+    src_44 = (0.2 * np.sin(2.0 * np.pi * 300.0 * t44)).astype(np.float32)
+    conv_44 = src_44.copy()
+    conv_44[int(0.8 * sr44) : int(1.3 * sr44)] = (0.2 * np.sin(2.0 * np.pi * 600.0 * t44[int(0.8 * sr44) : int(1.3 * sr44)])).astype(np.float32)
+    sp44 = tmp_path / "m9_src44.wav"
+    cp44 = tmp_path / "m9_conv44.wav"
+    sf.write(str(sp44), src_44, sr44, subtype="FLOAT")
+    sf.write(str(cp44), conv_44, sr44, subtype="FLOAT")
+    p_rep = AUDITORS.create("pitch_f0_auditor").audit(
+        ctx,
+        {"source_wav": sp44, "converted_wav": cp44, "pitch": 0, "engine": "seed_vc"},
+    )
+    assert p_rep["passed"] is False
+    for h in p_rep["repair_hints"]:
+        assert "crepe" not in json.dumps(h) and "index_rate" not in json.dumps(h), f"Seed-VC 八度跳变建议不应含 RVC 字段: {h}"
+
+
+
 
 
 

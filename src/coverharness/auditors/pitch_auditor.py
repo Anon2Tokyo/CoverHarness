@@ -152,20 +152,30 @@ class PitchF0Auditor(AuditorPlugin):
         octave_jump_spans = _collect_spans(jump_mask, "octave_jump")
         severe_drift_spans = _collect_spans(severe_mask, "severe_pitch_drift")
 
+        engine = str(targets.get("engine") or (targets.get("convert_cfg") or {}).get("engine") or "").lower()
+        is_seedvc = engine == "seed_vc"
         warnings: List[str] = []
         repair_hints: List[Dict[str, Any]] = []
         if octave_jump_spans:
             warnings.append(
                 f"检测到 {len(octave_jump_spans)} 处疑似八度跳变/劈音区间（如 {octave_jump_spans[0]['start_sec']}s~"
-                f"{octave_jump_spans[0]['end_sec']}s），建议对局部段落调整 f0_method 或切换转换引擎"
+                f"{octave_jump_spans[0]['end_sec']}s），建议对局部段落通过 span_overrides 更换参考或重跑修复"
             )
             repair_hints.append(
                 {
                     "param_path": "convert.span_overrides",
                     "action": "add_span_patch",
-                    "suggested_delta": {"f0_method": "crepe", "index_rate": 0.25},
-                    "bounds": [0.15, 0.45],
-                    "reason": f"检测到 {len(octave_jump_spans)} 处八度跳变区间，建议用 convert.span_overrides 局部切换 f0_method 或引擎",
+                    "suggested_delta": (
+                        {"diffusion_steps": 50, "cfg_rate": 0.62}
+                        if is_seedvc
+                        else {"f0_method": "crepe", "index_rate": 0.25}
+                    ),
+                    "bounds": [0.50, 0.80] if is_seedvc else [0.15, 0.45],
+                    "reason": (
+                        f"检测到 {len(octave_jump_spans)} 处八度跳变区间，建议用 convert.span_overrides 局部提高 diffusion_steps 或切换匹配该音高的 ref_key"
+                        if is_seedvc
+                        else f"检测到 {len(octave_jump_spans)} 处八度跳变区间，建议用 convert.span_overrides 局部切换 f0_method 或引擎"
+                    ),
                     "spans": [{"start_sec": s["start_sec"], "end_sec": s["end_sec"]} for s in octave_jump_spans[:5]],
                 }
             )

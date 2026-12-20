@@ -109,6 +109,8 @@ class VocalRoughnessAuditor(AuditorPlugin):
             else:
                 bad_spans.append(item)
 
+        engine = str(targets.get("engine") or (targets.get("convert_cfg") or {}).get("engine") or "").lower()
+        is_seedvc = engine == "seed_vc"
         warnings: List[str] = []
         repair_hints: List[Dict[str, Any]] = []
         if ratio > max_flat_ratio:
@@ -135,9 +137,17 @@ class VocalRoughnessAuditor(AuditorPlugin):
                 {
                     "param_path": "convert.span_overrides",
                     "action": "add_span_patch",
-                    "suggested_delta": {"f0_method": "crepe", "index_rate": 0.22},
-                    "bounds": [0.15, 0.35],
-                    "reason": f"定位到 {len(bad_spans)} 处局部声码器干涩坏点，建议通过 convert.span_overrides 局部重跑或切换 seed_vc",
+                    "suggested_delta": (
+                        {"diffusion_steps": 50, "cfg_rate": 0.62}
+                        if is_seedvc
+                        else {"f0_method": "crepe", "index_rate": 0.22}
+                    ),
+                    "bounds": [0.50, 0.80] if is_seedvc else [0.15, 0.35],
+                    "reason": (
+                        f"定位到 {len(bad_spans)} 处局部干涩坏点，建议通过 convert.span_overrides 提高 diffusion_steps 或更换该段 ref_key"
+                        if is_seedvc
+                        else f"定位到 {len(bad_spans)} 处局部声码器干涩坏点，建议通过 convert.span_overrides 局部重跑或切换 seed_vc"
+                    ),
                     "spans": [{"start_sec": b["start_sec"], "end_sec": b["end_sec"]} for b in bad_spans[:5]],
                 }
             )

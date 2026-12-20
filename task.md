@@ -23,7 +23,7 @@
 | **M6** | 逐句「F0 × H1-H2」双维参考自动路由 | 乐句级音高+闭合度双维匹配 `soft/mid/belt/high`，告别高潮偏素与假声误切怒音 | `[x] 已完成` |
 | **M7** | 可选并行压缩增厚节点 `parallel_vocal_crush` | 1176 风格中低频并行重压 + 偶次谐波增厚，按曲风按需开关，零抒情歌副作用 | `[x] 已完成` |
 | **M8** | 跨性别八度解耦与和声多声部防劈音诊断 | 自动计算男↔女高/低八度伴奏无损解耦方案，量化和声多声部转换风险 | `[x] 已完成` |
-| **M9** | 多参考声纹审计与引擎感知修复闭环 | 按段对齐实际参考干声消除误报；全部审计器精准感知 `seed_vc` vs `rvc_v2` | `[ ] 待开始` |
+| **M9** | 多参考声纹审计与引擎感知修复闭环 | 按段对齐实际参考干声消除误报；全部审计器精准感知 `seed_vc` vs `rvc_v2` | `[x] 已完成` |
 | **M10** | 全自动参考提取 `extract-refs` + 文档与回归测试 | 一键从角色无损素材按 F0×H1-H2 四象限切出四档参考，补齐单测与 `SKILL.md` | `[ ] 待开始` |
 
 ---
@@ -213,17 +213,17 @@
 
 ## M9：多参考自适应声纹审计与引擎感知修复闭环
 
-- [ ] **M9.1 多参考自适应 `speaker_similarity_auditor`**
+- [x] **M9.1 多参考自适应 `speaker_similarity_auditor`**
   - 文件：`src/coverharness/auditors/similarity_auditor.py`、`src/coverharness/cli.py`
   - 改动：
     - 自动加载角色 `refs` 下的全部可用参考干声（`default / soft / mid / belt / high`）计算声纹向量库；
     - 读取 `recipe.json` 中各段实际指定的 `ref_key`（以及每个段落匹配到的最佳参考 `best_ref_key`），按段对齐计算相似度并同时保留与 `default` 的基线对比，彻底消除“轻声主歌跟摇滚默认参考硬比导致误报”的问题。
-- [ ] **M9.2 全部 Vocal 审计器引擎感知（Engine-Aware `repair_hints`）**
+- [x] **M9.2 全部 Vocal 审计器引擎感知（Engine-Aware `repair_hints`）**
   - 文件：`src/coverharness/auditors/similarity_auditor.py`、`src/coverharness/auditors/roughness_auditor.py`、`src/coverharness/auditors/pitch_auditor.py`、`src/coverharness/auditors/vocal_auditor.py`、`src/coverharness/cli.py`
   - 改动：
     - `cli.py` 向 Vocal 审计器传入当前 `engine` 与 `convert_cfg`；
     - 当 `engine == "seed_vc"` 时，不再错误推送 RVC 专属的 `index_rate` / `f0_method=crepe`，而是精准输出 Seed-VC 专属修复建议（如 `cfg_rate`、`ref_key`、`diffusion_steps`、`rms_mix_rate`、局部 `span_overrides` 重跑配置）。
-- [ ] **M9.3 验收与单测**
+- [x] **M9.3 验收与单测**
   - 新增 M9 单元测试：验证 `seed_vc` 模式下审计器输出的 `repair_hints` 零 RVC 字段残留，且多参考匹配逻辑正确选择每段对应参考。
 
 ---

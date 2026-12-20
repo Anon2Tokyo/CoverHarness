@@ -141,12 +141,14 @@ class VocalArtifactAuditor(AuditorPlugin):
         conv_sib_crest, conv_sib_peak_hz = _sibilance_metrics(conv_m, csr)
         sib_delta_db = round(conv_sib_crest - src_sib_crest, 2) if src_sib_crest > -80.0 else 0.0
 
+        engine = str(targets.get("engine") or (targets.get("convert_cfg") or {}).get("engine") or "").lower()
+        is_seedvc = engine == "seed_vc"
         warnings: List[str] = []
         repair_hints: List[Dict[str, Any]] = []
         if harsh_delta > max_harsh_delta:
             warnings.append(
                 f"干声 2.5-6.5kHz 存在感/刺耳区偏高 {harsh_delta:+.2f} dB (阈值 <= {max_harsh_delta:+.1f} dB)，"
-                f"建议在 mix.vocal_eq_dynamics 中削减 presence_db 或降低 RVC index_rate"
+                + ("建议在 mix.vocal_eq_dynamics 中削减 presence_db 或微降 cfg_rate" if is_seedvc else "建议在 mix.vocal_eq_dynamics 中削减 presence_db 或降低 RVC index_rate")
             )
             repair_hints.append(
                 {

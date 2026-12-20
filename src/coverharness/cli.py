@@ -235,11 +235,14 @@ def _run_vocal_audits(
     character_profile: Optional[Dict[str, Any]] = None,
     pitch: int = 0,
     pitch_schedule: Optional[List[Dict[str, Any]]] = None,
+    engine: Optional[str] = None,
+    convert_cfg: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     reports: Dict[str, Any] = {}
     all_passed = True
     all_warnings: List[str] = []
     all_hints: List[Dict[str, Any]] = []
+    eff_engine = engine or (str(convert_cfg.get("engine", "")) if isinstance(convert_cfg, dict) else "")
     for name in auditor_names:
         auditor = AUDITORS.create(name)
         rep = auditor.audit(
@@ -250,6 +253,8 @@ def _run_vocal_audits(
                 "character_profile": character_profile,
                 "pitch": pitch,
                 "pitch_schedule": pitch_schedule or [],
+                "engine": eff_engine,
+                "convert_cfg": convert_cfg or {},
             },
         )
         reports[name] = rep
@@ -341,6 +346,8 @@ def cmd_convert(args: argparse.Namespace) -> None:
         character_profile=char_profile,
         pitch=int(conv_cfg.get("pitch", 0)),
         pitch_schedule=pitch_schedule,
+        engine=engine_name,
+        convert_cfg=conv_cfg,
     )
     log_banner(f"Stage 2 干声质检结果: {'PASS ✓' if audit_summary['passed'] else 'WARNING !'}")
     print(json.dumps(audit_summary, ensure_ascii=False, indent=2))
@@ -703,6 +710,7 @@ def cmd_audit(args: argparse.Namespace) -> None:
             else ["vocal_artifact_auditor", "vocal_roughness_auditor", "pitch_f0_auditor", "speaker_similarity_auditor"]
         )
         pitch = int(recipe.get("convert", {}).get("pitch", 0)) if recipe else 0
+        conv_cfg_a = recipe.get("convert", {}) if recipe else {}
         results["convert"] = _run_vocal_audits(
             ctx,
             conv_wav,
@@ -710,6 +718,8 @@ def cmd_audit(args: argparse.Namespace) -> None:
             list(vocal_auditors),
             character_profile=char_profile,
             pitch=pitch,
+            engine=str(conv_cfg_a.get("engine", "")) if isinstance(conv_cfg_a, dict) else None,
+            convert_cfg=conv_cfg_a if isinstance(conv_cfg_a, dict) else None,
         )
 
     if stage in ("mix", "all"):

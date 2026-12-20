@@ -19,9 +19,9 @@ from ..registry import AUDITORS
 
 @AUDITORS.register("speaker_similarity_auditor")
 class SpeakerSimilarityAuditor(AuditorPlugin):
-    """基于本地 CAMPPlus 声纹模型计算全曲及 sparse/dense 段落与角色参考干声的余弦相似度"""
+    """基于本地 CAMPPlus 声纹模型的多参考自适应声纹审计（支持按段对齐实际参考与引擎感知修复建议）"""
 
-    description = "声纹像度质检 (CAMPPlus)：量化全曲与 sparse/dense 段落像不像目标角色"
+    description = "声纹像度质检 (CAMPPlus 多参考自适应)：量化全曲与 sparse/dense 段落像不像目标角色"
 
     def audit(
         self,
@@ -35,68 +35,129 @@ class SpeakerSimilarityAuditor(AuditorPlugin):
         if not isinstance(char_profile, dict):
             return {"passed": True, "warnings": [], "metrics": {"skipped": "缺少 character_profile"}}
 
+        convert_cfg = targets.get("convert_cfg") if isinstance(targets.get("convert_cfg"), dict) else {}
+        engine = str(targets.get("engine") or convert_cfg.get("engine") or "").lower()
+        is_seedvc = engine == "seed_vc"
+
+        # 收集角色所有可用的参考干声路径（按 ref_key 映射）
+        ref_paths: Dict[str, Path] = {}
         try:
-            ref_wav = resolve_seedvc_ref(char_profile, ref_key=str(cfg.get("ref_key", "default")))
+            default_ref = resolve_seedvc_ref(char_profile, ref_key=str(cfg.get("ref_key", "default")))
+            ref_paths["default"] = default_ref
         except FileNotFoundError:
             return {"passed": True, "warnings": [], "metrics": {"skipped": "角色未配置参考干声 ref，跳过声纹对比"}}
 
-        ckpt = CAMPPLUS_CKPT if (CAMPPLUS_CKPT and CAMPPLUS_CKPT.is_file()) else (SEED_VC_DIR / "campplus_cn_common.bin")
-        if not ckpt.is_file():
-            return {"passed": True, "warnings": [], "metrics": {"skipped": f"CAMPPlus checkpoint not found: {ckpt}"}}
+        refs_map = char_profile.get("refs") or {}
+        if isinstance(refs_map, dict):
+            for rk in refs_map.keys():
+                if rk in ref_paths:
+                    continue
+                try:
+                    p = resolve_seedvc_ref(char_profile, ref_key=str(rk))
+                    if p.is_file():
+                        ref_paths[str(rk)] = p
+                except FileNotFoundError:
+                    continue
+
+        embed_fn = cfg.get("_embed_fn")
 
         import librosa
         import numpy as np
         import soundfile as sf
-        import torch
-        import torchaudio
 
-        seedvc_str = str(SEED_VC_DIR)
-        if seedvc_str not in sys.path:
-            sys.path.insert(0, seedvc_str)
-        from modules.campplus.DTDNN import CAMPPlus
+        model = None
+        device = "cpu"
+        if embed_fn is None:
+            ckpt = CAMPPLUS_CKPT if (CAMPPLUS_CKPT and CAMPPLUS_CKPT.is_file()) else (SEED_VC_DIR / "campplus_cn_common.bin")
+            if not ckpt.is_file():
+                return {"passed": True, "warnings": [], "metrics": {"skipped": f"CAMPPlus checkpoint not found: {ckpt}"}}
 
-        device = "cuda" if torch.cuda.is_available() else "cpu"
-        model = CAMPPlus(feat_dim=80, embedding_size=192)
-        model.load_state_dict(torch.load(str(ckpt), map_location="cpu"))
-        model.eval().to(device)
+            import torch
+            import torchaudio
 
-        def _embed(arr_16k: np.ndarray) -> Optional[np.ndarray]:
-            if len(arr_16k) < 16000:
-                return None
-            # 截取活跃唱段（最多 25s）避免长静音稀释声纹
-            hop = 160
-            nf = len(arr_16k) // hop
-            rms = np.sqrt(np.mean(arr_16k[: nf * hop].reshape(nf, hop) ** 2, axis=1))
-            active_idx = np.where(rms >= max(float(np.percentile(rms, 85)) * 0.15, 0.01))[0]
-            if len(active_idx) < 50:
-                return None
-            if len(active_idx) > 2500:
-                active_idx = active_idx[np.linspace(0, len(active_idx) - 1, 2500, dtype=int)]
-            chunks = [arr_16k[i * hop : (i + 1) * hop] for i in active_idx]
-            voiced = np.concatenate(chunks).astype(np.float32)
-            t = torch.from_numpy(voiced).unsqueeze(0).to(device)
-            feat = torchaudio.compliance.kaldi.fbank(t, num_mel_bins=80, dither=0, sample_frequency=16000)
-            feat = feat - feat.mean(dim=0, keepdim=True)
-            with torch.no_grad():
-                emb = model(feat.unsqueeze(0)).squeeze(0).cpu().numpy()
-            norm = float(np.linalg.norm(emb)) + 1e-9
-            return emb / norm
+            seedvc_str = str(SEED_VC_DIR)
+            if seedvc_str not in sys.path:
+                sys.path.insert(0, seedvc_str)
+            from modules.campplus.DTDNN import CAMPPlus
 
-        ref_y, rsr = sf.read(str(ref_wav), dtype="float32")
-        ref_16k = librosa.resample(_to_mono(ref_y), orig_sr=rsr, target_sr=16000) if rsr != 16000 else _to_mono(ref_y)
-        ref_emb = _embed(ref_16k)
+            device = "cuda" if torch.cuda.is_available() else "cpu"
+            model = CAMPPlus(feat_dim=80, embedding_size=192)
+            model.load_state_dict(torch.load(str(ckpt), map_location="cpu"))
+            model.eval().to(device)
 
+            def _embed(arr_16k: np.ndarray) -> Optional[np.ndarray]:
+                if len(arr_16k) < 16000:
+                    return None
+                hop = 160
+                nf = len(arr_16k) // hop
+                rms = np.sqrt(np.mean(arr_16k[: nf * hop].reshape(nf, hop) ** 2, axis=1))
+                active_idx = np.where(rms >= max(float(np.percentile(rms, 85)) * 0.15, 0.01))[0]
+                if len(active_idx) < 50:
+                    return None
+                if len(active_idx) > 2500:
+                    active_idx = active_idx[np.linspace(0, len(active_idx) - 1, 2500, dtype=int)]
+                chunks = [arr_16k[i * hop : (i + 1) * hop] for i in active_idx]
+                voiced = np.concatenate(chunks).astype(np.float32)
+                t = torch.from_numpy(voiced).unsqueeze(0).to(device)
+                feat = torchaudio.compliance.kaldi.fbank(t, num_mel_bins=80, dither=0, sample_frequency=16000)
+                feat = feat - feat.mean(dim=0, keepdim=True)
+                with torch.no_grad():
+                    emb = model(feat.unsqueeze(0)).squeeze(0).cpu().numpy()
+                norm = float(np.linalg.norm(emb)) + 1e-9
+                return emb / norm
+        else:
+            def _embed(arr_16k: np.ndarray) -> Optional[np.ndarray]:
+                emb = embed_fn(arr_16k)
+                if emb is None:
+                    return None
+                arr = np.asarray(emb, dtype=np.float32)
+                return arr / (float(np.linalg.norm(arr)) + 1e-9)
+
+        # 为去重后的每个参考音频文件计算声纹向量
+        file_emb_cache: Dict[str, Optional[np.ndarray]] = {}
+        ref_embs: Dict[str, np.ndarray] = {}
+        for rk, rpath in ref_paths.items():
+            fkey = str(rpath.resolve())
+            if fkey not in file_emb_cache:
+                ry, rsr = sf.read(str(rpath), dtype="float32")
+                r16 = librosa.resample(_to_mono(ry), orig_sr=rsr, target_sr=16000) if rsr != 16000 else _to_mono(ry)
+                file_emb_cache[fkey] = _embed(r16)
+            if file_emb_cache[fkey] is not None:
+                ref_embs[rk] = file_emb_cache[fkey]  # type: ignore[assignment]
+
+        ref_emb_default = ref_embs.get("default")
         conv_y, csr = sf.read(str(targets["converted_wav"]), dtype="float32")
         conv_16k = librosa.resample(_to_mono(conv_y), orig_sr=csr, target_sr=16000) if csr != 16000 else _to_mono(conv_y)
         full_emb = _embed(conv_16k)
 
-        if ref_emb is None or full_emb is None:
+        if ref_emb_default is None or full_emb is None:
             return {"passed": True, "warnings": [], "metrics": {"skipped": "有效唱段过短无法提取声纹"}}
 
-        overall_sim = round(float(np.dot(ref_emb, full_emb)), 4)
+        def _best_match(emb: np.ndarray, preferred_key: Optional[str] = None) -> tuple[str, float]:
+            best_k = "default"
+            best_s = float(np.dot(ref_emb_default, emb))
+            if preferred_key and preferred_key in ref_embs:
+                pref_s = float(np.dot(ref_embs[preferred_key], emb))
+                best_k, best_s = preferred_key, pref_s
+            for rk, remb in ref_embs.items():
+                s = float(np.dot(remb, emb))
+                if s > best_s:
+                    best_s = s
+                    best_k = rk
+            return best_k, round(best_s, 4)
+
+        overall_vs_default = round(float(np.dot(ref_emb_default, full_emb)), 4)
+        overall_best_k, overall_best_sim = _best_match(full_emb)
+
+        sec_ov = convert_cfg.get("section_overrides") if isinstance(convert_cfg.get("section_overrides"), dict) else {}
+        base_ref_k = str((convert_cfg.get("params") or {}).get("ref_key", "default"))
+
         section_sims: Dict[str, float] = {}
+        section_sims_vs_default: Dict[str, float] = {}
+        section_matched_refs: Dict[str, str] = {}
+
         if ctx.song_profile_path.is_file():
-            prof = json.loads(ctx.song_profile_path.read_text(encoding="utf-8"))
+            prof = json.loads(ctx.song_profile_path.read_text(encoding="utf-8-sig"))
             sections = prof.get("structure", {}).get("sections", [])
             for st in ("sparse", "dense"):
                 pieces = []
@@ -109,52 +170,105 @@ class SpeakerSimilarityAuditor(AuditorPlugin):
                 if pieces:
                     se = _embed(np.concatenate(pieces))
                     if se is not None:
-                        section_sims[st] = round(float(np.dot(ref_emb, se)), 4)
+                        section_sims_vs_default[st] = round(float(np.dot(ref_emb_default, se)), 4)
+                        pref_k = None
+                        if isinstance(sec_ov.get(st), dict) and sec_ov[st].get("ref_key"):
+                            pref_k = str(sec_ov[st]["ref_key"])
+                        elif st == "sparse" and "soft" in ref_embs:
+                            pref_k = "soft"
+                        elif st == "dense" and base_ref_k in ref_embs:
+                            pref_k = base_ref_k
+                        mk, ms = _best_match(se, preferred_key=pref_k)
+                        section_sims[st] = ms
+                        section_matched_refs[st] = mk
 
-        del model
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
+        if model is not None:
+            import torch
+
+            del model
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+
+        # 若存在多段参考对齐分数，全曲代表分取 max(overall_best_sim, 加权均值)，避免低音主歌+高音副歌混算拉低整体分
+        effective_overall_sim = overall_best_sim
+        if section_sims:
+            effective_overall_sim = round(max(overall_best_sim, float(np.mean(list(section_sims.values())))), 4)
 
         warnings: List[str] = []
         repair_hints: List[Dict[str, Any]] = []
-        if overall_sim < min_sim:
-            warnings.append(
-                f"整体声纹相似度偏低 ({overall_sim:.3f} < {min_sim:.2f})，建议提高 index_rate 或切换参考干声"
-            )
-            repair_hints.append(
-                {
-                    "param_path": "convert.params.index_rate",
-                    "action": "increase",
-                    "suggested_delta": 0.12,
-                    "bounds": [0.25, 0.70],
-                    "reason": f"整体声纹相似度 {overall_sim:.3f} < {min_sim:.2f}",
-                    "spans": [],
-                }
-            )
+        if effective_overall_sim < min_sim:
+            if is_seedvc:
+                warnings.append(
+                    f"整体声纹相似度偏低 ({effective_overall_sim:.3f} < {min_sim:.2f}，最佳匹配={overall_best_k})，"
+                    f"建议提高 cfg_rate 或开启 auto_ref_routing 匹配多档参考干声"
+                )
+                repair_hints.append(
+                    {
+                        "param_path": "convert.params.cfg_rate",
+                        "action": "increase",
+                        "suggested_delta": 0.08,
+                        "bounds": [0.55, 0.85],
+                        "reason": f"Seed-VC 整体声纹相似度 {effective_overall_sim:.3f} < {min_sim:.2f}，提高 cfg_rate 强化角色音色牵引",
+                        "spans": [],
+                    }
+                )
+            else:
+                warnings.append(
+                    f"整体声纹相似度偏低 ({effective_overall_sim:.3f} < {min_sim:.2f})，建议提高 index_rate 或切换参考干声"
+                )
+                repair_hints.append(
+                    {
+                        "param_path": "convert.params.index_rate",
+                        "action": "increase",
+                        "suggested_delta": 0.12,
+                        "bounds": [0.25, 0.70],
+                        "reason": f"整体声纹相似度 {effective_overall_sim:.3f} < {min_sim:.2f}",
+                        "spans": [],
+                    }
+                )
+
         if "sparse" in section_sims and section_sims["sparse"] < min_sim - 0.04:
-            warnings.append(
-                f"稀疏段(开头/主歌)声纹相似度偏低 ({section_sims['sparse']:.3f})，建议在 sparse 覆盖中提高 index_rate 或改用 ref_mid"
-            )
-            repair_hints.append(
-                {
-                    "param_path": "convert.section_overrides.sparse.index_rate",
-                    "action": "increase",
-                    "suggested_delta": 0.12,
-                    "bounds": [0.20, 0.65],
-                    "reason": f"稀疏段声纹相似度 {section_sims['sparse']:.3f} 偏低",
-                    "spans": [],
-                }
-            )
+            if is_seedvc:
+                warnings.append(
+                    f"稀疏段(开头/主歌)声纹相似度偏低 ({section_sims['sparse']:.3f}, ref={section_matched_refs.get('sparse')})，"
+                    f"建议在 sparse 覆盖中切换 ref_soft/ref_mid 或微调 cfg_rate"
+                )
+                repair_hints.append(
+                    {
+                        "param_path": "convert.section_overrides.sparse.ref_key",
+                        "action": "set",
+                        "suggested_delta": "soft" if "soft" in ref_embs else "mid",
+                        "bounds": ["soft", "mid", "default"],
+                        "reason": f"Seed-VC 稀疏段声纹相似度 {section_sims['sparse']:.3f} 偏低",
+                        "spans": [],
+                    }
+                )
+            else:
+                warnings.append(
+                    f"稀疏段(开头/主歌)声纹相似度偏低 ({section_sims['sparse']:.3f})，建议在 sparse 覆盖中提高 index_rate 或改用 ref_mid"
+                )
+                repair_hints.append(
+                    {
+                        "param_path": "convert.section_overrides.sparse.index_rate",
+                        "action": "increase",
+                        "suggested_delta": 0.12,
+                        "bounds": [0.20, 0.65],
+                        "reason": f"稀疏段声纹相似度 {section_sims['sparse']:.3f} 偏低",
+                        "spans": [],
+                    }
+                )
+
         if "dense" in section_sims and section_sims["dense"] < min_sim - 0.04:
             warnings.append(
-                f"满编段(副歌)声纹相似度偏低 ({section_sims['dense']:.3f})，建议检查副歌是否逼近音域天花板或换用 belt 参考干声"
+                f"满编段(副歌)声纹相似度偏低 ({section_sims['dense']:.3f}, ref={section_matched_refs.get('dense')})，"
+                f"建议检查副歌是否逼近音域天花板或换用 belt/high 参考干声"
             )
             repair_hints.append(
                 {
-                    "param_path": "convert.section_overrides.dense.ref_key",
-                    "action": "set",
-                    "suggested_delta": "belt",
-                    "bounds": ["default", "mid", "belt"],
+                    "param_path": "convert.section_overrides.dense.ref_key" if is_seedvc else "convert.section_overrides.dense.index_rate",
+                    "action": "set" if is_seedvc else "increase",
+                    "suggested_delta": ("belt" if "belt" in ref_embs else "default") if is_seedvc else 0.10,
+                    "bounds": ["default", "mid", "belt", "high"] if is_seedvc else [0.25, 0.70],
                     "reason": f"满编副歌段声纹相似度 {section_sims['dense']:.3f} 偏低",
                     "spans": [],
                 }
@@ -165,8 +279,13 @@ class SpeakerSimilarityAuditor(AuditorPlugin):
             "warnings": warnings,
             "repair_hints": repair_hints,
             "metrics": {
-                "ref_audio": ref_wav.name,
-                "overall_cosine_similarity": overall_sim,
+                "ref_audio": default_ref.name,
+                "evaluated_refs": sorted(list(ref_embs.keys())),
+                "overall_cosine_similarity": effective_overall_sim,
+                "overall_vs_default_similarity": overall_vs_default,
+                "overall_best_ref": overall_best_k,
                 "section_cosine_similarity": section_sims,
+                "section_matched_refs": section_matched_refs,
+                "section_vs_default_similarity": section_sims_vs_default,
             },
         }
