@@ -25,6 +25,8 @@
 | **M8** | 跨性别八度解耦与和声多声部防劈音诊断 | 自动计算男↔女高/低八度伴奏无损解耦方案，量化和声多声部转换风险 | `[x] 已完成` |
 | **M9** | 多参考声纹审计与引擎感知修复闭环 | 按段对齐实际参考干声消除误报；全部审计器精准感知 `seed_vc` vs `rvc_v2` | `[x] 已完成` |
 | **M10** | 全自动参考提取 `extract-refs` + 文档与回归测试 | 一键从角色无损素材按 F0×H1-H2 四象限切出四档参考，补齐单测与 `SKILL.md` | `[x] 已完成` |
+| **M11** | 4 条通用「反古德哈特护栏」工程落地 | 并行压缩锁胸声低通、参考提取提纯净度、稀疏段路由阻尼、`2.0–4.2kHz` 听觉疲劳窄带监控 | `[ ] 待开始` |
+| **M12** | 零成本「独立 Subagent 盲听门禁」与 `blind-pack` CLI | 支持新歌单曲盲审与随机 A/B 盲听 PK 脱敏打包，写入 `SKILL.md` 强制盲听终审与否决权 | `[ ] 待开始` |
 
 ---
 
@@ -239,3 +241,47 @@
 - [x] **M10.2 同步 `SKILL.md` / `README` 与全量回归测试**
   - 文件：`skills/coverharness/SKILL.md`、`tests/test_harness_core.py`
   - 改动：更新 V3.1 全套 Agent 调参决策协议（双维路由、`parallel_vocal_crush` 开关条件、八度解耦、和声防劈音、多参考审计、`extract-refs` 工作流），跑通全量单元测试并逐阶段提交。
+
+---
+
+# CoverHarness V3.2「盲听闭环 + 反古德哈特护栏」升级计划（M11–M12）
+
+> **核心目标**：根治“数学指标飘红、人耳反向优化（古德哈特定律）”的系统性盲区——通过 4 条全歌全角色通用的物理防过载护栏 + 零成本「独立上下文 Subagent 盲听门禁（单曲盲审 + 随机 A/B 盲测 PK 否决权）」，把听觉反馈真正闭环进 CoverHarness。
+
+---
+
+## M11：4 条通用「反古德哈特护栏」工程落地
+
+- [ ] **M11.1 `parallel_vocal_crush` 收紧为纯胸声安全默认（保护 `2k–5kHz` AI 毛刺雷区）**
+  - 文件：`src/coverharness/dsp/vocal_nodes.py`、`src/coverharness/recipe.py`
+  - 改动：将 `parallel_vocal_crush` 默认参数与 `init-recipe` 模板收紧至 `lp_hz=1600.0`、`drive=1.25`、`bias=0.05`、`mix=0.12`（仍保留参数可配，但默认严格避开 `2k–5kHz` 声码器金属毛刺区，只增厚 `150–1600Hz` 胸声厚度）。
+- [ ] **M11.2 `extract-refs` 提高独唱纯净度硬门槛**
+  - 文件：`src/coverharness/character.py`
+  - 改动：强化 `solo_margin_db >= 20 dB` 高纯净度优先权重，对 `< 18 dB` 混入和声/伴奏残影的窗口施加重扣分（同时保留在低纯净素材库下的优雅软降级），杜绝带残影的脏片段入选 `high / belt` 参考。
+- [ ] **M11.3 `phrase_routing_map` 引入伴奏密度平滑阻尼（防稀疏段断崖跳变）**
+  - 文件：`src/coverharness/analyzers/features.py`、`src/coverharness/analyzers/acoustic_profiler.py`、`src/coverharness/converters/seed_vc.py`
+  - 改动：路由匹配可选传入当前乐句所处伴奏密度 `section_type`（`sparse` / `dense`）；在 `sparse` 稀疏伴奏段对直接切入 `high` 档施加平滑阻尼惩罚（不写死一刀切禁止，既防钢琴独奏副歌突然变尖断层，又不误伤极端清唱飙高音）。
+- [ ] **M11.4 新增 `2.0–4.2kHz` 听觉疲劳窄带监控**
+  - 文件：`src/coverharness/auditors/vocal_auditor.py`、`src/coverharness/auditors/mix_auditor.py`
+  - 改动：在干声与成品混音质检中新增 `fatigue_2k_4k2_delta_db`（对比原唱/原曲的 `2.0–4.2kHz` 窄带相对能量偏移，专门抓出宽带 `2.5–6.5kHz` 均值掩盖不住的耳疲劳尖峰与贴图感），超标时输出结构化 `repair_hints`。
+- [ ] **M11.5 验收与单测**
+  - 在 `tests/test_harness_core.py` 新增 M11 专项测试，验证上述 4 条护栏行为正确且不破坏任何已有测试。
+
+---
+
+## M12：零成本「独立 Subagent 盲听门禁」与 `blind-pack` CLI
+
+- [ ] **M12.1 新增 `coverharness blind-pack` 确定性匿名切片打包 CLI**
+  - 文件：`src/coverharness/blind.py`（新增）、`src/coverharness/cli.py`
+  - 改动：
+    - 基于 `song_profile.json` 自动定位并切出 3 个高危 22 秒轻量 192k MP3 切片（`01_verse` 稀疏主歌、`02_transition` 主→副歌起爆过渡、`03_climax` 满编终极高潮），并同时间戳导出原曲基准切片 `orig_*.mp3`；
+    - 支持 **模式一（新歌单曲盲审）**：导出 `candidate_*.mp3` + `orig_*.mp3`；
+    - 支持 **模式二（`--baseline` 随机 A/B 盲听 PK）**：使用 `SystemRandom` 随机洗牌脱敏为 `track_A_*.mp3` / `track_B_*.mp3`，并将盲盒谜底写入子代理隔离区之外的私有 `blind_key.json`。
+- [ ] **M12.2 更新 `skills/coverharness/SKILL.md` 写入 V3.2 盲听终审门禁与防过载铁律**
+  - 文件：`skills/coverharness/SKILL.md`
+  - 改动：
+    - 规定混音出片后必须调用 `coverharness blind-pack` 并拉起**零历史上下文独立 Subagent（`blind-audio-critic`）**通过 `read_file` 亲耳盲听验收；
+    - 明确单曲盲审 P0 拦截规则与迭代改进时的 **随机 A/B PK 一票否决权**；
+    - 写入 Seed-VC 高音长音 `cfg_rate` 安全区间（`0.62–0.68`）、禁止 `2k–4.5kHz` 级联过载、单变量克制调优等通用调参红线。
+- [ ] **M12.3 验收与全量回归单测**
+  - 新增 M12 单元测试验证单曲模式、A/B 随机脱敏模式与 CLI 参数解析，确保全量回归测试 100% 通过。
