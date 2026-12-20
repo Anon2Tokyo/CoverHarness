@@ -19,6 +19,7 @@ import argparse
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from .blind import pack_blind_audit_clips
 from .character import extract_character_refs, list_characters, load_character_profile, profile_character_audio
 from .converters.stitch import apply_convert_span_overrides, build_pitch_schedule, patch_audio_span
 from .env import OUTPUT_DIR, WORKSPACE_DIR, log_banner, resolve_ffmpeg, sanitize_filename
@@ -786,6 +787,20 @@ def cmd_audit(args: argparse.Namespace) -> None:
     print(json.dumps(results, ensure_ascii=False, indent=2))
 
 
+def cmd_blind_pack(args: argparse.Namespace) -> None:
+    res = pack_blind_audit_clips(
+        job_dir=Path(args.job_dir),
+        candidate_path=Path(args.candidate),
+        baseline_path=Path(args.baseline) if args.baseline else None,
+        orig_path=Path(args.orig) if args.orig else None,
+        out_dir=Path(args.out_dir) if args.out_dir else None,
+        clip_sec=float(args.clip_sec),
+        bitrate=str(args.bitrate),
+    )
+    log_banner(f"Stage 4b 盲听门禁匿名切片打包完成 (mode={res['mode']})")
+    print(json.dumps(res, ensure_ascii=False, indent=2))
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="coverharness",
@@ -853,6 +868,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_aud.add_argument("--character", default=None, help="可选角色名（无 recipe 时用于相似度/粗糙度角色护栏）")
     p_aud.add_argument("--mix-path", default=None, help="成品 MP3/FLAC 路径（stage=mix/all 时可选指定）")
     p_aud.set_defaults(func=cmd_audit)
+
+    p_bp = sub.add_parser("blind-pack", help="Stage 4b: 导出零元数据脱敏盲听切片（支持单曲盲审与随机 A/B PK）")
+    p_bp.add_argument("--job-dir", required=True, help="工作目录（用于读取 song_profile.json 与 01_input.wav）")
+    p_bp.add_argument("--candidate", required=True, help="新生成的候选成品 MP3/FLAC/WAV 路径")
+    p_bp.add_argument("--baseline", default=None, help="可选基线旧版成品路径（提供时自动随机洗牌为 track_A / track_B）")
+    p_bp.add_argument("--orig", default=None, help="可选原曲参考音频路径（默认自动使用 <job_dir>/01_input.wav）")
+    p_bp.add_argument("--out-dir", default=None, help="可选匿名切片输出目录（默认 <job_dir>/blind_audit_clips）")
+    p_bp.add_argument("--clip-sec", type=float, default=22.0, help="单段盲听切片时长（秒，默认 22.0）")
+    p_bp.add_argument("--bitrate", default="192k", help="统一导出码率（默认 192k，防码率泄露）")
+    p_bp.set_defaults(func=cmd_blind_pack)
 
     return parser
 

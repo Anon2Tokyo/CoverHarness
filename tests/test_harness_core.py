@@ -1581,6 +1581,67 @@ def test_m11_anti_goodhart_guardrails(tmp_path: Path):
     assert any("2.0-4.2kHz" in w for w in va["warnings"])
 
 
+def test_m12_blind_pack_single_and_ab_modes(tmp_path: Path):
+    from coverharness.blind import pack_blind_audit_clips, select_blind_audit_windows
+    from coverharness.cli import build_parser
+
+    sr = 44100
+    dur = 12.0
+    t = np.linspace(0.0, dur, int(sr * dur), endpoint=False, dtype=np.float32)
+    y_orig = np.stack([0.2 * np.sin(2.0 * np.pi * 300.0 * t)] * 2, axis=1).astype(np.float32)
+    y_a = np.stack([0.2 * np.sin(2.0 * np.pi * 350.0 * t)] * 2, axis=1).astype(np.float32)
+    y_b = np.stack([0.2 * np.sin(2.0 * np.pi * 400.0 * t)] * 2, axis=1).astype(np.float32)
+
+    orig_p = tmp_path / "01_input.wav"
+    cand_p = tmp_path / "new_v32_secret_name.wav"
+    base_p = tmp_path / "old_v30_secret_name.wav"
+    sf.write(str(orig_p), y_orig, sr, subtype="FLOAT")
+    sf.write(str(cand_p), y_a, sr, subtype="FLOAT")
+    sf.write(str(base_p), y_b, sr, subtype="FLOAT")
+
+    # 模拟结构画像
+    (tmp_path / "song_profile.json").write_text(
+        json.dumps(
+            {
+                "structure": {
+                    "sections": [
+                        {"type": "sparse", "start_sec": 0.0, "end_sec": 5.0, "has_vocal": True},
+                        {"type": "dense", "start_sec": 5.0, "end_sec": 12.0, "has_vocal": True},
+                    ]
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    wins = select_blind_audit_windows(json.loads((tmp_path / "song_profile.json").read_text(encoding="utf-8")), 12.0, clip_sec=3.0)
+    assert len(wins) == 3
+
+    # 1. 模式一：新歌单曲盲审
+    res_single = pack_blind_audit_clips(job_dir=tmp_path, candidate_path=cand_p, clip_sec=3.0)
+    assert res_single["mode"] == "single"
+    assert "orig" in res_single["blind_clips"] and "candidate" in res_single["blind_clips"]
+    assert len(res_single["blind_clips"]["candidate"]) == 3
+    for fp in res_single["blind_clips"]["candidate"]:
+        assert Path(fp).is_file() and "secret" not in Path(fp).name
+
+    # 2. 模式二：A/B 随机脱敏盲听 PK（谜底必须存放在 clips_dir 之外）
+    res_ab = pack_blind_audit_clips(job_dir=tmp_path, candidate_path=cand_p, baseline_path=base_p, clip_sec=3.0)
+    assert res_ab["mode"] == "ab_blind"
+    assert set(res_ab["blind_clips"].keys()) == {"orig", "track_A", "track_B"}
+    key_path = Path(res_ab["secret_key_path"])
+    assert key_path.is_file() and key_path.parent != Path(res_ab["clips_dir"])
+    key_data = json.loads(key_path.read_text(encoding="utf-8"))
+    roles = {key_data["mapping"]["track_A"]["role"], key_data["mapping"]["track_B"]["role"]}
+    assert roles == {"candidate", "baseline"}
+
+    # 3. CLI 参数解析
+    parser = build_parser()
+    args = parser.parse_args(["blind-pack", "--job-dir", str(tmp_path), "--candidate", str(cand_p), "--baseline", str(base_p)])
+    assert args.command == "blind-pack" and args.baseline == str(base_p)
+
+
+
 
 
 

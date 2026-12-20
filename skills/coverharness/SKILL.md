@@ -1,11 +1,11 @@
 ---
 name: coverharness
-description: Orchestrate the pluggable CoverHarness V3.1 AI voice cover pipeline (`coverharness` CLI) with panoptic acoustic-musicological profiling, F0×H1-H2 phrase ref routing, character ref extraction/profiling, declarative recipes, section & timestamp-span overrides, drum-preserving transposition, parallel vocal compression, and engine-aware MixCritic self-healing quality gates.
+description: Orchestrate the pluggable CoverHarness V3.2 AI voice cover pipeline (`coverharness` CLI) with panoptic acoustic-musicological profiling, F0×H1-H2 phrase ref routing, anti-Goodhart guardrails, declarative recipes, drum-preserving transposition, objective quality gates, and zero-cost blind Subagent audio critique (single-track & randomized A/B PK).
 ---
 
 # coverharness
 
-Act as the studio producer and parameter orchestrator for **CoverHarness V3.1** (`coverharness` CLI). Never rely on blind defaults: always inspect `song_profile.json` (which merges `source_quality`, `separation_audit`, V3.1 panoptic acoustic/musicological profiles, `phrase_routing_map`, `octave_relief_options`, `harmony_profile.convert_harmony_safe`, and `character_vs_song_delta`) and `models/<character>/metadata.json` first, author an explicit song-adapted `recipe.json`, and iterate using structured engine-aware `repair_hints` until every vocal and master quality gate reports `passed: true`.
+Act as the studio producer and parameter orchestrator for **CoverHarness V3.2** (`coverharness` CLI). Never rely on blind defaults or proxy metrics alone: always inspect `song_profile.json` and `models/<character>/metadata.json` first, author a restrained song-adapted `recipe.json`, pass objective vocal/mix gates, and complete a **strictly blind zero-context Subagent listening audit** (`coverharness blind-pack` + `blind-audio-critic`) before final delivery.
 
 ## Step-by-Step Orchestration Protocol
 
@@ -42,7 +42,8 @@ Act as the studio producer and parameter orchestrator for **CoverHarness V3.1** 
 - **Engine Selection, Dual-Axis Auto Ref Routing & Surgical `span_overrides` (`convert`)** *(see `references/applio-rvc-params.md` and `references/seed-vc-params.md`)*:
   - Keep `pre_gate_enabled: false` (default). Never post-pitch-shift RVC output vocals.
   - `rvc_v2` supports `f0_method` (`rmvpe`/`crepe`/`swiftf0`/`fcpe`), `formant_shifting`, `hop_length`, and `split_audio`.
-  - `seed_vc` enforces 44.1 kHz SVC (`f0_condition=True`, `auto_f0_adjust=False`); when the character has multi-ref acoustic profiling (`soft / mid / belt / high`), set `"auto_ref_routing": true` (and optional `ref_overrides` per ref key) so phrases automatically match on both `projected F0` and glottal closure `H1-H2` (high belting -> `belt/high`, high breathy falsetto -> `soft`, zero genre hardcoding). Raise `rms_mix_rate` (`0.35–0.50`) when `separation_audit.inst_vocal_bleed_corr < 0.08` to preserve original dynamic power.
+  - `seed_vc` enforces 44.1 kHz SVC (`f0_condition=True`, `auto_f0_adjust=False`); when the character has multi-ref acoustic profiling (`soft / mid / belt / high`), set `"auto_ref_routing": true` (and optional `ref_overrides` per ref key) so phrases automatically match on both `projected F0` and glottal closure `H1-H2` (with automatic sparse-section damping against jarring piano-verse jumps).
+    - **Anti-Goodhart `cfg_rate` & `rms_mix_rate` Redlines**: Keep sustained/high-note `cfg_rate` restrained at **`0.62–0.68`** (never push `>= 0.75` on sustained high ballads — it inflates CAM++ while causing thin, metallic/plastic artifacts!). Keep `rms_mix_rate` moderate (`0.18–0.32`) unless separation is ultra-clean and breath tails remain quiet.
   - **Harmony Conversion Safety**: only set `convert.convert_harmony: true` when `harmony_profile.convert_harmony_safe: true` (monophonic clean backing). When `convert_harmony_safe: false` (polyphonic chords/choir), keep `convert_harmony: false` and use shifted original harmony widened to the sides.
   - **`convert.span_overrides`**: When `pitch_f0_auditor` or `vocal_roughness_auditor` reports localized bad spans (`[start_sec, end_sec]`), patch ONLY those exact spans (`[{"start_sec": 42.5, "end_sec": 45.2, "engine": "seed_vc", "params": {...}, "crossfade_ms": 100}]`) instead of altering the entire verse/chorus.
 - **Vocal DSP Chain (`mix.vocal_chain` + `mix.section_overrides` + `mix.span_overrides`)**:
@@ -53,7 +54,7 @@ Act as the studio producer and parameter orchestrator for **CoverHarness V3.1** 
   - **`dynamic_deesser`**: set `center_hz: "auto"` (or pin from `sibilance_breath_profile.sibilance_peak_hz`), `max_reduction_db: -4.0`, and set `vocal_eq_dynamics.deesser_intensity: 0.0`.
   - **`vocal_eq_dynamics` (N-Band Parametric EQ + Controllable Serial Comp)**:
     - Use `mud_hz/mud_db` (`350–500 Hz`, `-1.5 to -3.0 dB` if `mud_350_600` is in `masking_profile.hotspot_bands`), `nasal_hz/nasal_db` (`900–1300 Hz`, `-1.0 to -2.0 dB` if nasal), `warm_db`, `presence_db`, `air_db`, arbitrary `extra_bands`, explicit `comp1_attack_ms/release_ms`, `comp2_attack_ms/release_ms`, and `output_gain_db`.
-  - **`parallel_vocal_crush`** *(optional, default `enabled: false`)*: zero-phase `180–4500 Hz` 1176-style parallel compression + oversampled even-harmonic warmth. Enable ONLY on dense rock/power-ballad choruses (or high-note `mix.span_overrides`, `mix: 0.12–0.22`) to add chest thickness and intensity; leave disabled on airy/delicate acoustic or traditional-instrument ballads.
+  - **`parallel_vocal_crush`** *(optional, default `enabled: false`)*: zero-phase **`180–1600 Hz` chest-only** 1176-style parallel compression + mild oversampled warmth (`drive: 1.25`, `mix: 0.12`). **NEVER raise `lp_hz` above `1800 Hz` or stack high `drive` with `tube_warmth` and positive `presence_db` on AI vocals** — `2k–4.5kHz` is the AI vocoder metallic glare zone! Leave disabled on airy/delicate acoustic or traditional-instrument ballads.
   - **`stereo_delay_send`**: supports `mode: "mono" | "dual" | "pingpong"` with BPM tokens (`delay_left_ms: "auto_bpm_1_8"`, `delay_right_ms: "auto_bpm_1_8d"`) and `duck_enabled: true`.
   - **`studio_reverb_send`**: prefer `engine: "convolution"` (`ir_preset` from `reverb_profile.recommended_ir_preset`, `rt60_sec` from `estimated_rt60_sec`, `pre_delay_ms: "auto_bpm_1_32"`, `wet_mid_cut_db: 2.0`, `duck_enabled: true`, optional `preserve_tail_sec: 1.5` when track ends abruptly on a sung note).
   - **`mix.span_overrides`**: surgical per-phrase DSP tweaks (`[{"start_sec": 82.0, "end_sec": 86.5, "crossfade_ms": 300, "nodes": {"vocal_eq_dynamics": {"presence_db": -2.0}}}]`).
@@ -66,6 +67,13 @@ Act as the studio producer and parameter orchestrator for **CoverHarness V3.1** 
 ### 3. Stage 2–4: Convert, Mix & `MixCritic` Self-Healing Loop
 
 - Run `coverharness convert --job-dir "<JOB_DIR>" --recipe "<JOB_DIR>/recipe.json"` and inspect `vocal_audit.json` (4 core auditors + optional `singmos_auditor`).
-- Run `coverharness mix --job-dir "<JOB_DIR>" --recipe "<JOB_DIR>/recipe.json"` and inspect `mix_audit.json` (`mix_reference_auditor` checking LUFS, True Peak, LRA, **PSR ≥ 6.5 dB**, **full & <150Hz stereo phase correlation**, **post-carve masking**, **post-DSP sibilance**, V/I balance, reverb W/D, LTAS tilt + optional `audiobox_mix_auditor`).
-- **Follow top-level `repair_hints[]`**: every failed check emits structured `{param_path, action, suggested_delta, bounds, reason, spans}`. Apply the bounded parameter deltas or `span_overrides` directly, then re-run `mix` (~30–40s) or `convert` (only if vocal-stage issues require patching) until `passed: true`.
+- Run `coverharness mix --job-dir "<JOB_DIR>" --recipe "<JOB_DIR>/recipe.json"` and inspect `mix_audit.json` (`mix_reference_auditor` checking LUFS, True Peak, LRA, **PSR ≥ 6.5 dB**, **full & <150Hz stereo phase correlation**, **post-carve masking**, **post-DSP sibilance**, **`2.0–4.2kHz` narrowband ear-fatigue delta**, V/I balance, reverb W/D, LTAS tilt + optional `audiobox_mix_auditor`).
+- **Follow top-level `repair_hints[]` with controlled single-variable edits**: never stack 5+ aggressive boosts at once, and never treat tiny Audiobox `PQ` deltas (`±0.05`) or high CAM++ alone as proof of better human listenability.
+- **Stage 4b: Mandatory Zero-Context Blind Subagent Listening Gate (`blind-pack`)**:
+  - **First cover of a new song (Single-Track Mode)**:
+    `coverharness blind-pack --job-dir "<JOB_DIR>" --candidate "<OUTPUT_MP3>"`
+    Spawn a fresh zero-context `blind-audio-critic` subagent with ONLY the anonymized `orig_*.mp3` and `candidate_*.mp3` clip paths (never pass `recipe.json`, version labels, or scores). Deliver only if no `P0` listening defects (metallic/plastic high-note breakdown, 2–4.5kHz harsh pasted-on glare, jarring section jump, severe articulation blur) are reported.
+  - **Refinement / V2+ iteration (Randomized A/B PK Mode — Anti-Regression Veto)**:
+    `coverharness blind-pack --job-dir "<JOB_DIR>" --candidate "<NEW_MP3>" --baseline "<OLD_MP3>"`
+    Pass ONLY `orig_*`, `track_A_*`, and `track_B_*` to the zero-context blind subagent (keep `blind_audit_key.json` hidden from the subagent). Unmask after verdict: **the new version MUST win the blind A/B PK to replace the baseline!**
 - Standalone audit anytime: `coverharness audit --job-dir "<JOB_DIR>" --stage <prep|convert|mix|all> [--recipe "<JOB_DIR>/recipe.json"]`.

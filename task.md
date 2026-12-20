@@ -26,7 +26,7 @@
 | **M9** | 多参考声纹审计与引擎感知修复闭环 | 按段对齐实际参考干声消除误报；全部审计器精准感知 `seed_vc` vs `rvc_v2` | `[x] 已完成` |
 | **M10** | 全自动参考提取 `extract-refs` + 文档与回归测试 | 一键从角色无损素材按 F0×H1-H2 四象限切出四档参考，补齐单测与 `SKILL.md` | `[x] 已完成` |
 | **M11** | 4 条通用「反古德哈特护栏」工程落地 | 并行压缩锁胸声低通、参考提取提纯净度、稀疏段路由阻尼、`2.0–4.2kHz` 听觉疲劳窄带监控 | `[x] 已完成` |
-| **M12** | 零成本「独立 Subagent 盲听门禁」与 `blind-pack` CLI | 支持新歌单曲盲审与随机 A/B 盲听 PK 脱敏打包，写入 `SKILL.md` 强制盲听终审与否决权 | `[ ] 待开始` |
+| **M12** | 零成本「独立 Subagent 盲听门禁」与 `blind-pack` CLI | 支持新歌单曲盲审与随机 A/B 盲听 PK 脱敏打包，写入 `SKILL.md` 强制盲听终审与否决权 | `[x] 已完成` |
 
 ---
 
@@ -271,17 +271,17 @@
 
 ## M12：零成本「独立 Subagent 盲听门禁」与 `blind-pack` CLI
 
-- [ ] **M12.1 新增 `coverharness blind-pack` 确定性匿名切片打包 CLI**
+- [x] **M12.1 新增 `coverharness blind-pack` 确定性匿名切片打包 CLI**
   - 文件：`src/coverharness/blind.py`（新增）、`src/coverharness/cli.py`
   - 改动：
     - 基于 `song_profile.json` 自动定位并切出 3 个高危 22 秒轻量 192k MP3 切片（`01_verse` 稀疏主歌、`02_transition` 主→副歌起爆过渡、`03_climax` 满编终极高潮），并同时间戳导出原曲基准切片 `orig_*.mp3`；
     - 支持 **模式一（新歌单曲盲审）**：导出 `candidate_*.mp3` + `orig_*.mp3`；
     - 支持 **模式二（`--baseline` 随机 A/B 盲听 PK）**：使用 `SystemRandom` 随机洗牌脱敏为 `track_A_*.mp3` / `track_B_*.mp3`，并将盲盒谜底写入子代理隔离区之外的私有 `blind_key.json`。
-- [ ] **M12.2 更新 `skills/coverharness/SKILL.md` 写入 V3.2 盲听终审门禁与防过载铁律**
+- [x] **M12.2 更新 `skills/coverharness/SKILL.md` 写入 V3.2 盲听终审门禁与防过载铁律**
   - 文件：`skills/coverharness/SKILL.md`
   - 改动：
     - 规定混音出片后必须调用 `coverharness blind-pack` 并拉起**零历史上下文独立 Subagent（`blind-audio-critic`）**通过 `read_file` 亲耳盲听验收；
     - 明确单曲盲审 P0 拦截规则与迭代改进时的 **随机 A/B PK 一票否决权**；
     - 写入 Seed-VC 高音长音 `cfg_rate` 安全区间（`0.62–0.68`）、禁止 `2k–4.5kHz` 级联过载、单变量克制调优等通用调参红线。
-- [ ] **M12.3 验收与全量回归单测**
+- [x] **M12.3 验收与全量回归单测**
   - 新增 M12 单元测试验证单曲模式、A/B 随机脱敏模式与 CLI 参数解析，确保全量回归测试 100% 通过。
