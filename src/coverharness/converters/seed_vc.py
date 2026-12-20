@@ -248,6 +248,41 @@ def _apply_envelope_and_gate(
     return converted_wav
 
 
+def _collect_anchor_refs(character_profile: Dict[str, Any]) -> List[Path]:
+    """收集角色 metadata.json['refs'] 中所有存在的参考干声路径（去重），供核心声纹球面质心锚定使用。"""
+    char_dir_raw = character_profile.get("_char_dir")
+    refs = character_profile.get("refs")
+    if not char_dir_raw or not isinstance(refs, dict):
+        return []
+    char_dir = Path(char_dir_raw)
+    seen = set()
+    out: List[Path] = []
+    for key in ("default", "mid", "soft", "belt", "high"):
+        rel = refs.get(key)
+        if not rel:
+            continue
+        p = Path(rel)
+        if not p.is_absolute():
+            p = char_dir / p
+        if p.is_file():
+            rp = p.resolve()
+            if str(rp) not in seen:
+                seen.add(str(rp))
+                out.append(rp)
+    for key, rel in refs.items():
+        if key in ("default", "mid", "soft", "belt", "high") or not rel:
+            continue
+        p = Path(rel)
+        if not p.is_absolute():
+            p = char_dir / p
+        if p.is_file():
+            rp = p.resolve()
+            if str(rp) not in seen:
+                seen.add(str(rp))
+                out.append(rp)
+    return out
+
+
 def _run_seedvc_batch(
     source_wav: Path,
     out_wav: Path,
@@ -285,9 +320,18 @@ def _run_seedvc_batch(
 
     steps = int(params["diffusion_steps"])
     cfg_rate = float(params["cfg_rate"])
+    use_bridge = bool(params.get("use_scientific_bridge", True))
+    anchor_refs = _collect_anchor_refs(character_profile)
+    default_alpha = 0.45 if len(anchor_refs) >= 2 else 1.0
+    style_alpha = float(params.get("style_blend_alpha", default_alpha))
+    f0_cutoff = float(params.get("f0_smooth_cutoff_hz", 10.0))
+    f0_glitch = float(params.get("f0_glitch_semitones", 1.5))
+    overlap_frames = int(params.get("overlap_frame_len", 32))
+
     print(
         f"[*] [Seed-VC] ref={eff_ref.name} | pitch={pitch:+d} | steps={steps} | "
-        f"cfg={cfg_rate} | rms_mix={params.get('rms_mix_rate', 0.20)}"
+        f"cfg={cfg_rate} | rms_mix={params.get('rms_mix_rate', 0.20)} | "
+        f"bridge={use_bridge} (alpha={style_alpha:.2f}, f0_lp={f0_cutoff:.1f}Hz, ov={overlap_frames})"
     )
 
     hf_cache_f = SEED_VC_DIR / "checkpoints" / "hf_cache"
@@ -295,28 +339,66 @@ def _run_seedvc_batch(
     out_dir = work_dir / "raw_out"
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    cmd = [
-        sys.executable,
-        str(infer_script),
-        "--source",
-        str(packed_src.resolve()),
-        "--target",
-        str(eff_ref.resolve()),
-        "--output",
-        str(out_dir.resolve()),
-        "--diffusion-steps",
-        str(steps),
-        "--inference-cfg-rate",
-        str(cfg_rate),
-        "--f0-condition",
-        "True",
-        "--auto-f0-adjust",
-        "False",
-        "--semi-tone-shift",
-        str(pitch),
-        "--fp16",
-        "True",
-    ]
+    if use_bridge:
+        bridge_script = Path(__file__).resolve().parent / "seedvc_bridge.py"
+        cmd = [
+            sys.executable,
+            str(bridge_script),
+            "--seed-vc-dir",
+            str(SEED_VC_DIR.resolve()),
+            "--source",
+            str(packed_src.resolve()),
+            "--target",
+            str(eff_ref.resolve()),
+            "--output",
+            str(out_dir.resolve()),
+            "--diffusion-steps",
+            str(steps),
+            "--inference-cfg-rate",
+            str(cfg_rate),
+            "--f0-condition",
+            "True",
+            "--auto-f0-adjust",
+            "False",
+            "--semi-tone-shift",
+            str(pitch),
+            "--fp16",
+            "True",
+            "--style-blend-alpha",
+            str(style_alpha),
+            "--f0-smooth-cutoff-hz",
+            str(f0_cutoff),
+            "--f0-glitch-semitones",
+            str(f0_glitch),
+            "--overlap-frame-len",
+            str(overlap_frames),
+        ]
+        if anchor_refs and style_alpha < 0.999:
+            cmd.append("--anchor-refs")
+            cmd.extend([str(p) for p in anchor_refs])
+    else:
+        cmd = [
+            sys.executable,
+            str(infer_script),
+            "--source",
+            str(packed_src.resolve()),
+            "--target",
+            str(eff_ref.resolve()),
+            "--output",
+            str(out_dir.resolve()),
+            "--diffusion-steps",
+            str(steps),
+            "--inference-cfg-rate",
+            str(cfg_rate),
+            "--f0-condition",
+            "True",
+            "--auto-f0-adjust",
+            "False",
+            "--semi-tone-shift",
+            str(pitch),
+            "--fp16",
+            "True",
+        ]
     if ckpt and ckpt.is_file():
         cmd.extend(["--checkpoint", str(ckpt.resolve())])
         if cfg and cfg.is_file():
@@ -494,7 +576,7 @@ class SeedVcConverter(ConverterPlugin):
                 src_info = sf.info(str(source_wav))
                 src_dur = src_info.frames / float(src_info.samplerate) if src_info.samplerate > 0 else None
                 out_sr = src_info.samplerate
-                cf_sec = 0.08
+                cf_sec = float(base_params.get("crossfade_sec", 0.14))
                 pad_for_cf = max(cf_sec, 0.25)
                 tracks_by_ref: Dict[str, Any] = {}
                 print(

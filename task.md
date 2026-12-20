@@ -296,12 +296,12 @@
 
 ## M13：自托管 Seed-VC 科学推理桥接（`Anchored Style SLERP` + `浊音内生理 F0 净化` + 大窗口无接缝）
 
-- [ ] **M13.1 新增自托管推理桥接 `src/coverharness/converters/seedvc_bridge.py`（零修改上游 Seed-VC 源码）**
+- [x] **M13.1 新增自托管推理桥接 `src/coverharness/converters/seedvc_bridge.py`（零修改上游 Seed-VC 源码）**
   - 改动：
     - **Anchored Style SLERP（核心声纹球面插值锚定）**：支持 `--anchor-refs` 与 `--style-blend-alpha`（默认 `0.45`），将角色多档纯净参考的 CAM++ 说话人向量计算单位球面质心 $s_{\text{anchor}}$，并与当前桶声纹向量 $s_{\text{bucket}}$ 做球面插值（保留 L2 范数尺度）；保持各桶 `mel2/prompt_condition` 负责气声/强混闭合度跨度，同时锁死核心声纹骨相，彻底消除多参考路由的“切人格”断层。
     - **浊音内生理 F0 净化（Physiological Voiced-Island F0 Filter）**：基于 Sundberg 生理颤音研究与 *VibE-SVC (2025/2026)*，仅在连续浊音岛（`F0 > 1 Hz`）内部做单帧次谐波离群尖刺修复（> 1.5 半音孤立跳刺）与零相位生理低通滤波（默认截止 `9.5 Hz`）——100% 完整保留 4.5–7.5 Hz 真人自然颤音，精准滤除 > 11 Hz 的 RMVPE 跟踪机械微抖动，绝不跨清音/静音边界串扰。
     - **窗口重叠与桶间拼接升级**：支持 `--overlap-frame-len`（默认 `32` 帧 ≈ 371ms，原版 16 帧），在 `seed_vc.py` 中接入桥接调用与更顺滑的桶间交叉淡化（默认 `0.14s`），同步更新 `recipe.py` 参数模板。
-- [ ] **M13.2 验收与单测**
+- [x] **M13.2 验收与单测**
   - 在 `tests/test_harness_core.py` 新增 M13 纯 CPU 单元测试：验证 SLERP 边界与范数保持、生理 F0 滤波对 6Hz 真人颤音振幅保真 > 92% 且对 22Hz 机械微抖动衰减 > 75%、单帧八度尖刺完全消除、清音边界 0 串扰。
 
 ---

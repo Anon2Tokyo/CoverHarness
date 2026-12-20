@@ -83,6 +83,12 @@ def build_recipe_template(character: str, engine: str = "rvc_v2") -> Dict[str, A
         convert_params: Dict[str, Any] = {
             "ref_key": "default",
             "auto_ref_routing": False,
+            "use_scientific_bridge": True,
+            "style_blend_alpha": 0.45,
+            "f0_smooth_cutoff_hz": 10.0,
+            "f0_glitch_semitones": 1.5,
+            "overlap_frame_len": 32,
+            "crossfade_sec": 0.14,
             "max_ref_sec": 10.0,
             "diffusion_steps": 40,
             "cfg_rate": 0.65,

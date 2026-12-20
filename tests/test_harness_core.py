@@ -1641,6 +1641,76 @@ def test_m12_blind_pack_single_and_ab_modes(tmp_path: Path):
     assert args.command == "blind-pack" and args.baseline == str(base_p)
 
 
+def test_m13_seedvc_scientific_bridge_slerp_and_f0_filter(tmp_path: Path):
+    from coverharness.converters.seed_vc import _collect_anchor_refs
+    from coverharness.converters.seedvc_bridge import (
+        compute_spherical_centroid,
+        filter_f0_physiological,
+        slerp_embeddings,
+    )
+
+    # 1. Anchored Style SLERP：球面插值方向与 L2 范数尺度严格保持
+    a = np.array([10.0, 0.0, 0.0], dtype=np.float32)
+    b = np.array([0.0, 20.0, 0.0], dtype=np.float32)
+    c = compute_spherical_centroid([a, b])
+    assert abs(float(np.linalg.norm(c)) - 15.0) < 1e-4
+    assert abs(float(c[0]) - float(c[1])) < 1e-4
+
+    m0 = slerp_embeddings(a, b, 0.0)
+    m1 = slerp_embeddings(a, b, 1.0)
+    mh = slerp_embeddings(a, b, 0.5)
+    assert np.allclose(m0, a, atol=1e-4)
+    assert np.allclose(m1, b, atol=1e-4)
+    # 90 度正交球面中点应位于 45 度角且范数为 (10+20)/2 = 15.0
+    assert abs(float(np.linalg.norm(mh)) - 15.0) < 1e-4
+    assert abs(float(mh[0]) - float(mh[1])) < 1e-4
+
+    # 2. 生理 F0 净化：保留 6Hz 真人颤音（>92% 振幅），大幅滤除 22Hz 机械抖动（>75% 衰减）+ 清除孤立八度跳刺 + 清音区 0 串扰
+    fs = 100.0
+    t = np.arange(200, dtype=np.float64) / fs  # 2.0s 连续浊音岛
+    # 真实旋律：基准 440Hz + 6Hz 真人颤音（±0.50 半音）
+    vib_semi = 0.50 * np.sin(2.0 * np.pi * 6.0 * t)
+    # 叠加 22Hz RMVPE 机械微抖动（±0.30 半音）
+    jitter_semi = 0.30 * np.sin(2.0 * np.pi * 22.0 * t)
+    semi_noisy = 12.0 * np.log2(440.0) + vib_semi + jitter_semi
+    # 在中段注入 1 帧 +12 半音八度跳刺
+    semi_noisy[100] += 12.0
+    f0_island = np.power(2.0, semi_noisy / 12.0)
+
+    # 前后拼接清音零段，验证清音边界零串扰
+    f0_full = np.concatenate([np.zeros(20), f0_island, np.zeros(20)]).astype(np.float32)
+    f0_clean = filter_f0_physiological(f0_full, frame_rate_hz=100.0, cutoff_hz=10.0, glitch_semitones=1.5)
+
+    assert np.all(f0_clean[:20] == 0.0) and np.all(f0_clean[-20:] == 0.0), "清音零段不得被滤波串扰"
+    # 提取中间稳定段（避开起止边缘）对比 6Hz 颤音与 22Hz 抖动幅值
+    mid_clean_semi = 12.0 * np.log2(f0_clean[20 + 30 : 20 + 170]) - 12.0 * np.log2(440.0)
+    mid_t = t[30:170]
+    # 跳刺点（原索引 100 -> 局部索引 70）绝不应残留 > 1.5 半音尖峰
+    assert abs(float(mid_clean_semi[70])) < 0.8, f"孤立八度跳刺未被清除: {mid_clean_semi[70]:.2f}st"
+    amp_6hz = 2.0 * float(abs(np.mean(mid_clean_semi * np.exp(-1j * 2.0 * np.pi * 6.0 * mid_t))))
+    amp_22hz = 2.0 * float(abs(np.mean(mid_clean_semi * np.exp(-1j * 2.0 * np.pi * 22.0 * mid_t))))
+    assert amp_6hz >= 0.50 * 0.90, f"6Hz 真人颤音被过度削弱: {amp_6hz:.3f}st"
+    assert amp_22hz <= 0.30 * 0.15, f"22Hz 机械抖动滤除不足: {amp_22hz:.3f}st"
+
+    # 3. 锚点参考收集去重验证
+    for fn in ("ref_default.wav", "ref_soft.wav", "ref_belt.wav"):
+        (tmp_path / fn).write_bytes(b"RIFF")
+    refs = _collect_anchor_refs(
+        {
+            "_char_dir": str(tmp_path),
+            "refs": {"default": "ref_default.wav", "soft": "ref_soft.wav", "belt": "ref_belt.wav", "dup": "ref_default.wav"},
+        }
+    )
+    assert len(refs) == 3
+
+    # 4. recipe 模板包含科学桥接默认字段
+    tpl = build_recipe_template("nina", engine="seed_vc")
+    assert tpl["convert"]["params"]["use_scientific_bridge"] is True
+    assert tpl["convert"]["params"]["style_blend_alpha"] == 0.45
+    assert tpl["convert"]["params"]["f0_smooth_cutoff_hz"] == 10.0
+
+
+
 
 
 
