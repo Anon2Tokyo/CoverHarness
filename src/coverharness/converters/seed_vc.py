@@ -208,8 +208,9 @@ def _apply_envelope_and_gate(
     t_src = (np.arange(n_src) + 0.5) * (hop_src / ssr)
     src_aligned = np.interp(t_conv, t_src, src_rms).astype(np.float32)
 
-    sing_mask = src_aligned >= max(open_th * 2.5, 0.03)
-    if np.any(sing_mask) and np.any(conv_rms[sing_mask] > 1e-5):
+    # 仅在原唱与当前分段均有实际转换信号的活跃帧上估算缩放比，防止分组推理中其他分段留白的 0 帧把 median 拖成 0 静音
+    sing_mask = (src_aligned >= max(open_th * 2.5, 0.03)) & (conv_rms >= 0.005)
+    if int(np.sum(sing_mask)) >= 5:
         scale = float(np.median(conv_rms[sing_mask])) / (float(np.median(src_aligned[sing_mask])) + 1e-6)
         src_scaled = src_aligned * scale
         target_rms = np.power(np.maximum(src_scaled, 1e-7), 1.0 - rms_mix) * np.power(
