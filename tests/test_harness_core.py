@@ -933,6 +933,73 @@ def test_m2_span_overrides_and_scheduled_pitch_audit(tmp_path: Path):
     validate_mix_recipe(tpl)
 
 
+def test_m3_drum_preserving_pitch_shift_and_harmony_control(tmp_path: Path):
+    from coverharness.cli import build_parser
+
+    sr = 44100
+    dur = 2.0
+    n = int(sr * dur)
+    t = np.linspace(0.0, dur, n, endpoint=False, dtype=np.float32)
+
+    # 合成伴奏：60Hz 鼓组低频 + 440Hz 谐波旋律；变调 +5 半音后，60Hz 鼓组频点应完全不动，440Hz 应移到 ~587Hz
+    drums = (0.35 * np.sin(2.0 * np.pi * 60.0 * t)).astype(np.float32)
+    harm = (0.25 * np.sin(2.0 * np.pi * 440.0 * t)).astype(np.float32)
+    drums_st = np.stack([drums, drums], axis=1)
+    harm_st = np.stack([harm, harm], axis=1)
+    inst_st = drums_st + harm_st
+
+    inst_wav = tmp_path / "instrumental_base.wav"
+    drums_wav = tmp_path / "mock_drums.wav"
+    nodrums_wav = tmp_path / "mock_nodrums.wav"
+    sf.write(str(inst_wav), inst_st, sr, subtype="FLOAT")
+    sf.write(str(drums_wav), drums_st, sr, subtype="FLOAT")
+    sf.write(str(nodrums_wav), harm_st, sr, subtype="FLOAT")
+
+    ctx = JobContext(job_dir=tmp_path, ffmpeg_bin="ffmpeg", ffprobe_bin="ffprobe")
+    res = DSP_NODES.create("inst_pitch_shift").process(
+        ctx,
+        {"inst_wav": inst_wav},
+        {"semitones": 5, "preserve_drums": True, "_drum_separator": lambda _c, _i, _m: (drums_wav, nodrums_wav)},
+    )
+    shifted_y, _ = sf.read(str(res["inst_wav"]), dtype="float32")
+    spec = np.abs(np.fft.rfft(shifted_y[:, 0] * np.hanning(len(shifted_y)))) ** 2
+    freqs = np.fft.rfftfreq(len(shifted_y), d=1.0 / sr)
+    e_60 = float(np.sum(spec[(freqs >= 55.0) & (freqs <= 65.0)]))
+    e_80 = float(np.sum(spec[(freqs >= 75.0) & (freqs <= 85.0)]))  # 若鼓被升 +5 半音会跑到 80Hz
+    e_587 = float(np.sum(spec[(freqs >= 575.0) & (freqs <= 600.0)]))  # 440 * 2^(5/12) ≈ 587.3 Hz
+    assert e_60 > e_80 * 10.0, "鼓组免疫变调应保持 60Hz 底鼓原封不动"
+    assert e_587 > e_80 * 5.0, "谐波轨 440Hz 应精准移调至 ~587Hz"
+
+    # 验证 SpectralPocketMixNode 接受独立 harmony_cfg（LPF + 宽展）并输出 carved_inst_wav
+    voc_st = np.stack([0.2 * np.sin(2.0 * np.pi * 330.0 * t)] * 2, axis=1).astype(np.float32)
+    harm_hi = np.stack([0.2 * np.sin(2.0 * np.pi * 14000.0 * t), -0.2 * np.sin(2.0 * np.pi * 14000.0 * t)], axis=1).astype(np.float32)
+    vw = tmp_path / "voc.wav"
+    hw = tmp_path / "harm.wav"
+    sf.write(str(vw), voc_st, sr, subtype="FLOAT")
+    sf.write(str(hw), harm_hi, sr, subtype="FLOAT")
+    pm = DSP_NODES.create("spectral_pocket_mix").process(
+        ctx,
+        {"vocal_wav": vw, "inst_wav": inst_wav, "harmony_wav": hw},
+        {
+            "vocal_gain_db": 0.0,
+            "inst_gain_db": 0.0,
+            "harmony_gain_db": 0.0,
+            "max_duck_db": 2.0,
+            "harmony_cfg": {"hp_hz": 160.0, "lp_hz": 8000.0, "mid_scale": 0.7, "side_scale": 1.3},
+        },
+    )
+    assert Path(pm["carved_inst_wav"]).is_file()
+    y_pm, _ = sf.read(str(pm["pre_master_wav"]), dtype="float32")
+    side_pm = 0.5 * (y_pm[:, 0] - y_pm[:, 1])
+    # 和声 14kHz 被 8kHz LPF 显著压低
+    assert float(np.sqrt(np.mean(side_pm ** 2))) < 0.08
+
+    # 验证 prep 新 CLI 参数
+    args = build_parser().parse_args(["prep", "--source", "a.wav", "--dereverb-echo", "--debleed-inst", "--extract-aspiration"])
+    assert args.dereverb_echo is True and args.debleed_inst is True and args.extract_aspiration is True
+
+
+
 
 
 

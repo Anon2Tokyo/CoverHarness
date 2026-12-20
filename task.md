@@ -17,7 +17,7 @@
 | **M0** | 代码暗伤清零 & Agent 上下文对齐 | 修复分段边界音量凹坑、Schema 错位、文档滞后与未接线审计 | `[x] 已完成` |
 | **M1** | 全景声学-乐理诊断与自动角色建档 | 把 AI Agent 一次性出片所需的 7 大声学/乐理上下文拉满 | `[x] 已完成` |
 | **M2** | 转换层精控与「时间戳外科手术刀」 | 支持秒级 `span_overrides` 局部修补、双 F0 去跳变、参考自动匹配 | `[x] 已完成` |
-| **M3** | 分离链升级与「鼓组免疫」伴奏变调 | 全链 float32、去混响+回声、和声独立轨、移调不伤鼓组瞬态 | `[ ] 待启动` |
+| **M3** | 分离链升级与「鼓组免疫」伴奏变调 | 全链 float32、去混响+回声、和声独立轨、移调不伤鼓组瞬态 | `[x] 已完成` |
 | **M4** | 录音室级 DSP 混音链补完 | N 段参数 EQ、气口柔和控制、超采样饱和、混响尾音与乒乓延迟 | `[ ] 待启动` |
 | **M5** | 歌唱神经质检与 MixCritic 自愈闭环 | PSR/相位/混音后复检、`SingMOS-Pro`、`Audiobox`、结构化修复提示 | `[ ] 待启动` |
 
@@ -94,23 +94,22 @@
 
 ## M3：分离链升级与「鼓组免疫」伴奏变调
 
-- [ ] **M3.1 分离全链 32-bit Float + 声明式清理增强**
-  - 文件：`src/coverharness/separators/roformer_4stem.py`、`src/coverharness/recipe.py`
+- [x] **M3.1 分离全链 32-bit Float + 声明式清理增强**
+  - 文件：`src/coverharness/separators/roformer_4stem.py`、`src/coverharness/cli.py`
   - 改动：
-    - `acquire_source_audio` 对 URL/本地文件统一标准化到 `44100 Hz` 立体声 `FLOAT`；所有中间分离干声与伴奏改存 `FLOAT`（告别 16-bit 量化损失）。
-    - 支持通过参数可选切换 `dereverb-echo_mel_band_roformer_sdr_13.4843_v2.ckpt`（去混响+回声二合一）、可选 `debleed` 伴奏二次去残留，以及可选 `aspiration` 气口轨分离。
-- [ ] **M3.2 和声与纯伴奏解耦**
-  - 文件：`src/coverharness/separators/roformer_4stem.py`、`src/coverharness/dsp/mix_nodes.py`、`src/coverharness/cli.py`
+    - `acquire_source_audio` 对 URL/抖音/本地文件统一标准化到 `44100 Hz` 立体声 `pcm_f32le`；分离与救援写盘全面升级为 32-bit `FLOAT`。
+    - 支持 `--dereverb-echo`（`dereverb-echo_mel_band_roformer_sdr_13.4843_v2.ckpt`）、`--debleed-inst`（伴奏二次去残留）、`--extract-aspiration`（剥离气口轨 `aspiration.wav`）。
+- [x] **M3.2 和声与纯伴奏解耦**
+  - 文件：`src/coverharness/dsp/mix_nodes.py`、`src/coverharness/cli.py`、`src/coverharness/recipe.py`
   - 改动：
-    - 保留 `instrumental_base.wav`（纯伴奏）与 `backing_vocals.wav`（原唱和声）的清晰分工，不再在 `prep` 期用写死的 `0.75` 把原唱和声永久焊死在伴奏里（保持向后兼容生成旧路径但 `mix` 优先按配方独立控轨）。
-    - `mix.harmony` 支持声明式控制和声来源（`converted` / `original` / `none`）、增益、HPF/LPF、去齿音、立体声宽展与微混响。
-- [ ] **M3.3 「鼓组免疫」伴奏变调（Drum-Preserving Pitch Shift）**
-  - 文件：`src/coverharness/dsp/mix_nodes.py`
+    - `mix.harmony` 支持声明式控制 `source`（`auto`/`converted`/`original`/`none`）、独立 `gain_db`、`hp_hz`、`lp_hz`、`mid_scale`、`side_scale` 以及原唱和声跟随伴奏自动移调（`pitch_shift_with_inst`）。
+    - `SpectralPocketMixNode` 同步输出 `carved_inst_wav` 供 M5 做真实挖槽后残余掩蔽审计。
+- [x] **M3.3 「鼓组免疫」伴奏变调（Drum-Preserving Pitch Shift）**
+  - 文件：`src/coverharness/dsp/mix_nodes.py`、`src/coverharness/cli.py`
   - 改动：
-    - 当 `inst_pitch != 0` 且开启 `preserve_drums: true`（默认开启，可声明关闭）时，调用已安装的 `audio_separator`（如 Demucs/RoFormer drums 模型，带 workspace 缓存）分离出 `drums.wav` 与 `no_drums.wav`；仅对 `no_drums.wav` 做移调，再与原版 `drums.wav` 精准对齐叠加，彻底保留鼓点瞬态与低频冲击力。
-    - 新增可选 `backend: "pedalboard" | "signalsmith"`（若环境安装 `signalsmith-stretch` 则支持复音高保真变调）。
-- [ ] **M3.4 验收与单测**
-  - 验证 drum-preserving 变调路径（Mock 分离）保持鼓轨频谱与瞬态不变、谐波轨精确移调；验证和声独立控轨增益与声像。
+    - `InstPitchShiftNode` 支持 `preserve_drums: true`（调用 `audio_separator` 分离并缓存 `inst_drums.wav`/`inst_no_drums.wav`，仅对非鼓声部移调再无损叠加原版鼓组），并支持可选 `signalsmith-stretch` 后端（不可用时优雅回退 `pedalboard`）。
+- [x] **M3.4 验收与单测**
+  - 新增 `test_m3_drum_preserving_pitch_shift_and_harmony_control` 验证 60Hz 鼓组频点不动 + 440Hz 谐波精准移调、和声独立 LPF/声像控制与新 `prep` 参数，全部 **19/19 PASS**。
 
 ---
 

@@ -14,11 +14,112 @@ from ..interfaces import DspNodePlugin, JobContext
 from ..registry import DSP_NODES
 
 
+def _pitch_shift_array(audio, sr: int, semitones: float, backend: str = "pedalboard"):
+    """对立体声 float32 数组做等速升降调（支持 pedalboard 与可选 signalsmith-stretch）。"""
+    import numpy as np
+
+    orig_len = audio.shape[0]
+    if audio.ndim == 1:
+        audio = np.stack([audio, audio], axis=1)
+    audio_f = np.ascontiguousarray(audio, dtype=np.float32)
+
+    if str(backend).lower() in ("signalsmith", "signalsmith_stretch"):
+        try:
+            import signalsmith_stretch  # type: ignore
+
+            stretch = signalsmith_stretch.Stretch()
+            stretch.preset(audio_f.shape[1], sr)
+            stretch.setTransposeSemitones(float(semitones))
+            shifted = stretch.process(audio_f.T).T.astype(np.float32)
+            if shifted.shape[0] > orig_len:
+                shifted = shifted[:orig_len]
+            elif shifted.shape[0] < orig_len:
+                shifted = np.vstack([shifted, np.zeros((orig_len - shifted.shape[0], shifted.shape[1]), dtype=np.float32)])
+            return shifted
+        except Exception as exc:
+            print(f"[!] signalsmith-stretch 不可用 ({exc})，优雅回退至 pedalboard.PitchShift")
+
+    from pedalboard import Pedalboard, PitchShift
+
+    board = Pedalboard([PitchShift(semitones=float(semitones))])
+    shifted = board(np.ascontiguousarray(audio_f.T, dtype=np.float32), sr).T.astype(np.float32)
+    if shifted.shape[0] > orig_len:
+        shifted = shifted[:orig_len]
+    elif shifted.shape[0] < orig_len:
+        shifted = np.vstack([shifted, np.zeros((orig_len - shifted.shape[0], shifted.shape[1]), dtype=np.float32)])
+    return shifted
+
+
+def _separate_drums_stem(ctx: JobContext, inst_wav: Path, drums_model: str = "htdemucs_ft.yaml"):
+    """
+    将伴奏拆分为 drums.wav 与 no_drums.wav（带 workspace 缓存），供鼓组免疫伴奏变调使用。
+    返回 (drums_wav, no_drums_wav)，若依赖/模型不可用则抛出异常由调用方优雅回退。
+    """
+    import shutil
+    import numpy as np
+    import soundfile as sf
+    from audio_separator.separator import Separator
+
+    from ..env import SEPARATOR_MODEL_DIR, free_cuda_cache
+
+    drums_cache = ctx.job_dir / "inst_drums.wav"
+    nodrums_cache = ctx.job_dir / "inst_no_drums.wav"
+    if drums_cache.is_file() and nodrums_cache.is_file() and drums_cache.stat().st_size > 10000:
+        return drums_cache, nodrums_cache
+
+    tmp_dir = ctx.job_dir / "_drums_split_tmp"
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    sep = Separator(
+        output_dir=str(tmp_dir),
+        model_file_dir=str(SEPARATOR_MODEL_DIR),
+        output_format="WAV",
+        output_single_stem="Drums",
+        normalization_threshold=0.9,
+        use_autocast=True,
+    )
+    sep.load_model(model_filename=drums_model)
+    outputs = sep.separate(str(inst_wav))
+    del sep
+    free_cuda_cache()
+
+    drums_out = None
+    for f in outputs:
+        fp = Path(f) if Path(f).is_absolute() else (tmp_dir / f)
+        if fp.is_file() and "drum" in fp.name.lower():
+            drums_out = fp
+            break
+    if drums_out is None:
+        raise RuntimeError("鼓组分离未产出有效 Drums 文件")
+
+    iy, sr = sf.read(str(inst_wav), dtype="float32")
+    dy, dsr = sf.read(str(drums_out), dtype="float32")
+    if iy.ndim == 1:
+        iy = np.stack([iy, iy], axis=1)
+    if dy.ndim == 1:
+        dy = np.stack([dy, dy], axis=1)
+    if dsr != sr:
+        import librosa
+
+        dy = np.stack(
+            [librosa.resample(dy[:, 0], orig_sr=dsr, target_sr=sr), librosa.resample(dy[:, 1], orig_sr=dsr, target_sr=sr)],
+            axis=1,
+        ).astype(np.float32)
+    n = min(len(iy), len(dy))
+    drums_arr = np.zeros_like(iy, dtype=np.float32)
+    drums_arr[:n] = dy[:n, : iy.shape[1]]
+    nodrums_arr = (iy - drums_arr).astype(np.float32)
+
+    sf.write(str(drums_cache), drums_arr, sr, subtype="FLOAT")
+    sf.write(str(nodrums_cache), nodrums_arr, sr, subtype="FLOAT")
+    shutil.rmtree(tmp_dir, ignore_errors=True)
+    return drums_cache, nodrums_cache
+
+
 @DSP_NODES.register("inst_pitch_shift")
 class InstPitchShiftNode(DspNodePlugin):
-    """伴奏无损等速升降调（优先 RubberBand / pedalboard.PitchShift，回退 FFmpeg）"""
+    """伴奏无损等速升降调（支持「鼓组免疫」只移调谐波声部 + pedalboard / signalsmith 后端）"""
 
-    description = "伴奏无损等速升降调 (RubberBand / pedalboard.PitchShift)"
+    description = "伴奏无损等速升降调（支持 preserve_drums 鼓组免疫变调 + pedalboard / signalsmith）"
 
     def process(self, ctx: JobContext, inputs: Dict[str, Any], params: Dict[str, Any]) -> Dict[str, Any]:
         inst_wav = Path(inputs["inst_wav"])
@@ -26,26 +127,42 @@ class InstPitchShiftNode(DspNodePlugin):
         if semitones == 0:
             return inputs
 
-        shifted_wav = ctx.job_dir / f"instrumental_pitch_{semitones:+d}.wav"
+        preserve_drums = bool(params.get("preserve_drums", False))
+        backend = str(params.get("backend", "pedalboard"))
+        drums_model = str(params.get("drums_model", "htdemucs_ft.yaml"))
+        suffix = "_nodrums" if preserve_drums else ""
+        shifted_wav = ctx.job_dir / f"instrumental_pitch_{semitones:+d}{suffix}.wav"
         if shifted_wav.is_file() and shifted_wav.stat().st_size > 10000:
             print(f"[*] [DSP: inst_pitch_shift] 复用已缓存变调伴奏: {shifted_wav.name}")
             return {**inputs, "inst_wav": shifted_wav}
 
         import numpy as np
         import soundfile as sf
-        from pedalboard import Pedalboard, PitchShift
 
-        print(f"[*] [DSP: inst_pitch_shift] RubberBand 无损变调伴奏 ({semitones:+d} 半音)...")
+        if preserve_drums:
+            try:
+                sep_fn = params.get("_drum_separator") or _separate_drums_stem
+                drums_wav, nodrums_wav = sep_fn(ctx, inst_wav, drums_model)
+                drums_y, dsr = sf.read(str(drums_wav), dtype="float32")
+                harm_y, hsr = sf.read(str(nodrums_wav), dtype="float32")
+                if drums_y.ndim == 1:
+                    drums_y = np.stack([drums_y, drums_y], axis=1)
+                if harm_y.ndim == 1:
+                    harm_y = np.stack([harm_y, harm_y], axis=1)
+                print(f"[*] [DSP: inst_pitch_shift] 鼓组免疫变调 ({semitones:+d} 半音, backend={backend})：仅移调谐波声部，原样保留鼓点瞬态...")
+                harm_shifted = _pitch_shift_array(harm_y, hsr, semitones, backend=backend)
+                n = min(len(drums_y), len(harm_shifted))
+                merged = np.zeros((max(len(drums_y), len(harm_shifted)), 2), dtype=np.float32)
+                merged[: len(harm_shifted)] += harm_shifted[:, :2]
+                merged[: len(drums_y)] += drums_y[:, :2]
+                sf.write(str(shifted_wav), merged[:n].astype(np.float32), hsr, subtype="FLOAT")
+                return {**inputs, "inst_wav": shifted_wav}
+            except Exception as exc:
+                print(f"[!] 鼓组分离不可用 ({exc})，优雅回退至全伴奏等速变调")
+
+        print(f"[*] [DSP: inst_pitch_shift] 等速变调伴奏 ({semitones:+d} 半音, backend={backend})...")
         audio, sr = sf.read(str(inst_wav), dtype="float32")
-        orig_len = audio.shape[0]
-        if audio.ndim == 1:
-            audio = np.stack([audio, audio], axis=1)
-        board = Pedalboard([PitchShift(semitones=float(semitones))])
-        shifted = board(np.ascontiguousarray(audio.T, dtype=np.float32), sr).T
-        if shifted.shape[0] > orig_len:
-            shifted = shifted[:orig_len]
-        elif shifted.shape[0] < orig_len:
-            shifted = np.vstack([shifted, np.zeros((orig_len - shifted.shape[0], shifted.shape[1]), dtype=np.float32)])
+        shifted = _pitch_shift_array(audio, sr, semitones, backend=backend)
         sf.write(str(shifted_wav), shifted.astype(np.float32), sr, subtype="FLOAT")
         return {**inputs, "inst_wav": shifted_wav}
 
@@ -607,10 +724,18 @@ class SpectralPocketMixNode(DspNodePlugin):
         gain_mat = gaussian_filter1d(gain_mat, sigma=1.5, axis=0).astype(np.float32)
         mid_carved = librosa.istft(Z_mid * gain_mat, hop_length=hop, length=n).astype(np.float32)
         inst_out = np.stack([mid_carved + inst_side, mid_carved - inst_side], axis=1)
+        carved_inst_wav = ctx.job_dir / "mix_carved_inst.wav"
+        sf.write(str(carved_inst_wav), inst_out.astype(np.float32), sr, subtype="FLOAT")
         mixed = vy + inst_out
 
+        harm_cfg = params.get("harmony_cfg") or {}
         if harmony_wav is not None and Path(harmony_wav).is_file() and Path(harmony_wav).stat().st_size > 10000:
             from scipy.signal import butter, sosfiltfilt
+
+            h_hp_hz = float(harm_cfg.get("hp_hz", 150.0))
+            h_lp_hz = float(harm_cfg.get("lp_hz", 10500.0))
+            h_mid_scale = float(harm_cfg.get("mid_scale", 0.85))
+            h_side_scale = float(harm_cfg.get("side_scale", 1.25))
 
             hy, hsr = sf.read(str(harmony_wav), dtype="float32")
             if hy.ndim == 1:
@@ -623,12 +748,16 @@ class SpectralPocketMixNode(DspNodePlugin):
             if len(hy) < n:
                 hy = np.vstack([hy, np.zeros((n - len(hy), 2), dtype=np.float32)])
             hy_seg = hy[:n]
-            # 和声轨施加 150Hz 高通与轻度 M/S 立体声展宽，避免与中置主唱低中频打架
+            # 和声轨独立高通/低通与 M/S 立体声展宽，避免与中置主唱打架
             if len(hy_seg) > 64 and sr > 400:
-                sos_hp = butter(2, 150.0 / (sr * 0.5), btype="high", output="sos")
-                hy_seg = sosfiltfilt(sos_hp, hy_seg, axis=0).astype(np.float32)
-            h_mid = 0.5 * (hy_seg[:, 0] + hy_seg[:, 1]) * 0.85
-            h_side = 0.5 * (hy_seg[:, 0] - hy_seg[:, 1]) * 1.25
+                if h_hp_hz > 20.0:
+                    sos_hp = butter(2, min(h_hp_hz / (sr * 0.5), 0.45), btype="high", output="sos")
+                    hy_seg = sosfiltfilt(sos_hp, hy_seg, axis=0).astype(np.float32)
+                if 2000.0 < h_lp_hz < sr * 0.48:
+                    sos_lp = butter(2, h_lp_hz / (sr * 0.5), btype="low", output="sos")
+                    hy_seg = sosfiltfilt(sos_lp, hy_seg, axis=0).astype(np.float32)
+            h_mid = 0.5 * (hy_seg[:, 0] + hy_seg[:, 1]) * h_mid_scale
+            h_side = 0.5 * (hy_seg[:, 0] - hy_seg[:, 1]) * h_side_scale
             hy_wide = np.stack([h_mid + h_side, h_mid - h_side], axis=1)
             mixed = mixed + hy_wide * h_gain
 
@@ -637,4 +766,4 @@ class SpectralPocketMixNode(DspNodePlugin):
             f"[*] [DSP: spectral_pocket_mix] 16-band M/S pocket ({lo_hz:.0f}-{hi_hz:.0f}Hz) | "
             f"max_duck=-{max_duck_db:.1f}dB"
         )
-        return {**inputs, "pre_master_wav": raw_mix_wav}
+        return {**inputs, "pre_master_wav": raw_mix_wav, "carved_inst_wav": carved_inst_wav}

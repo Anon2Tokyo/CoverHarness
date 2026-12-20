@@ -92,7 +92,15 @@ def cmd_prep(args: argparse.Namespace) -> None:
     ctx = _make_ctx(job_dir)
     acquire_source_audio(source=source, ctx=ctx, preview=args.preview)
     sep = SEPARATORS.create(args.separator)
-    sep.separate(ctx, {"dereverb_blend": args.dereverb_blend})
+    sep.separate(
+        ctx,
+        {
+            "dereverb_blend": args.dereverb_blend,
+            "dereverb_echo": bool(getattr(args, "dereverb_echo", False)),
+            "debleed_inst": bool(getattr(args, "debleed_inst", False)),
+            "extract_aspiration": bool(getattr(args, "extract_aspiration", False)),
+        },
+    )
     sep_rep = AUDITORS.create("separation_auditor").audit(ctx, {})
     sep_audit_path = ctx.job_dir / "separation_audit.json"
     sep_audit_path.write_text(json.dumps(sep_rep, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -427,14 +435,28 @@ def cmd_mix(args: argparse.Namespace) -> None:
     if not vocal_wav.is_file():
         raise FileNotFoundError(f"未找到转换后干声: {vocal_wav}，请先运行 convert 阶段")
 
+    # 声明式和声轨解耦路由（mix.harmony.source: auto | converted | original | none）
+    harm_cfg = mix_cfg.get("harmony") or {}
+    harm_source = str(harm_cfg.get("source", "auto")).lower()
     harmony_wav: Optional[Path] = None
-    cand_harm = ctx.job_dir / "converted_harmony.wav"
-    if conv_cfg.get("convert_harmony") and cand_harm.is_file():
-        harmony_wav = cand_harm
+    cand_conv_harm = ctx.job_dir / "converted_harmony.wav"
 
-    use_pure_inst = bool(mix_cfg.get("use_pure_instrumental", False)) or (harmony_wav is not None) or (
-        abs(int(conv_cfg.get("pitch", 0))) >= 6
-    )
+    if harm_source == "none":
+        harmony_wav = None
+        use_pure_inst = True
+    elif harm_source == "converted":
+        harmony_wav = cand_conv_harm if cand_conv_harm.is_file() else None
+        use_pure_inst = True
+    elif harm_source == "original":
+        harmony_wav = ctx.backing_vocals_wav if ctx.backing_vocals_wav.is_file() else None
+        use_pure_inst = True
+    else:
+        if conv_cfg.get("convert_harmony") and cand_conv_harm.is_file():
+            harmony_wav = cand_conv_harm
+        use_pure_inst = bool(mix_cfg.get("use_pure_instrumental", False)) or (harmony_wav is not None) or (
+            abs(int(conv_cfg.get("pitch", 0))) >= 6
+        )
+
     inst_wav = (
         ctx.instrumental_base_wav
         if (use_pure_inst and ctx.instrumental_base_wav.is_file())
@@ -526,13 +548,39 @@ def cmd_mix(args: argparse.Namespace) -> None:
         "harmony_wav": harmony_wav,
     }
 
-    # 2. 伴奏无损变调
+    # 2. 伴奏无损变调（支持鼓组免疫变调 + 可选原唱和声同步移调）
+    balance_cfg = dict(mix_cfg["balance"])
     inst_pitch = int(conv_cfg.get("inst_pitch", 0))
     if inst_pitch != 0:
-        state = DSP_NODES.create("inst_pitch_shift").process(ctx, state, {"semitones": inst_pitch})
+        preserve_drums = bool(balance_cfg.get("preserve_drums", conv_cfg.get("preserve_drums", False)))
+        pitch_backend = str(balance_cfg.get("inst_pitch_backend", conv_cfg.get("inst_pitch_backend", "pedalboard")))
+        state = DSP_NODES.create("inst_pitch_shift").process(
+            ctx,
+            state,
+            {"semitones": inst_pitch, "preserve_drums": preserve_drums, "backend": pitch_backend},
+        )
+        # 若使用原唱和声轨且开启 pitch_shift_with_inst，对原唱和声做同步移调以匹配新调性
+        if (
+            harm_source == "original"
+            and harmony_wav is not None
+            and bool(harm_cfg.get("pitch_shift_with_inst", True))
+        ):
+            import soundfile as sf
+            from .dsp.mix_nodes import _pitch_shift_array
+
+            h_shifted_path = ctx.job_dir / f"backing_vocals_pitch_{inst_pitch:+d}.wav"
+            if not (h_shifted_path.is_file() and h_shifted_path.stat().st_size > 10000):
+                hy_orig, hsr = sf.read(str(harmony_wav), dtype="float32")
+                hy_sh = _pitch_shift_array(hy_orig, hsr, inst_pitch, backend=pitch_backend)
+                sf.write(str(h_shifted_path), hy_sh, hsr, subtype="FLOAT")
+            state["harmony_wav"] = h_shifted_path
+
+    if harm_cfg:
+        if "gain_db" in harm_cfg:
+            balance_cfg["harmony_gain_db"] = float(harm_cfg["gain_db"])
+        balance_cfg["harmony_cfg"] = harm_cfg
 
     # 2.5 可选 K-Weighted 分段落 V/I 感知响度对齐
-    balance_cfg = mix_cfg["balance"]
     if balance_cfg.get("vi_match_enabled", False):
         vi_params: Dict[str, Any] = {
             "brightness_offset_db": float(balance_cfg.get("vi_brightness_offset_db", 0.0)),
@@ -714,6 +762,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_prep.add_argument("--job-dir", default=None, help="指定工作目录（省略则自动在 workspace/ 下创建）")
     p_prep.add_argument("--separator", default="roformer_4stem", help="分轨插件名（默认 roformer_4stem）")
     p_prep.add_argument("--dereverb-blend", type=float, default=0.85, help="初始去混响融合比例")
+    p_prep.add_argument("--dereverb-echo", action="store_true", help="启用去混响+去回声二合一 RoFormer 模型")
+    p_prep.add_argument("--debleed-inst", action="store_true", help="对纯伴奏轨执行二次去原唱残留 (Debleed)")
+    p_prep.add_argument("--extract-aspiration", action="store_true", help="剥离人声气口轨 aspiration.wav")
     p_prep.add_argument("--preview", action="store_true", help="仅截取 45s~75s 30秒片段")
     p_prep.set_defaults(func=cmd_prep)
 

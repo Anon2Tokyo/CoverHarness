@@ -27,6 +27,9 @@ from ..registry import SEPARATORS
 BS_ROFORMER_MODEL = "model_bs_roformer_ep_317_sdr_12.9755.ckpt"
 KARAOKE_MODEL = "mel_band_roformer_karaoke_aufr33_viperx_sdr_10.1956.ckpt"
 DEREVERB_MODEL = "dereverb_mel_band_roformer_anvuew_sdr_19.1729.ckpt"
+DEREVERB_ECHO_MODEL = "dereverb-echo_mel_band_roformer_sdr_13.4843_v2.ckpt"
+DEBLEED_MODEL = "mel_band_roformer_denoise_debleed_gabox.ckpt"
+ASPIRATION_MODEL = "aspiration_mel_band_roformer_sdr_18.9845.ckpt"
 
 
 def acquire_source_audio(
@@ -124,7 +127,7 @@ def acquire_source_audio(
                 str(src_path),
                 "-vn",
                 "-acodec",
-                "pcm_s16le",
+                "pcm_f32le",
                 "-ar",
                 "44100",
                 "-ac",
@@ -154,7 +157,7 @@ def acquire_source_audio(
                 "-i",
                 str(raw_wav),
                 "-acodec",
-                "pcm_s16le",
+                "pcm_f32le",
                 "-ar",
                 "44100",
                 "-ac",
@@ -164,7 +167,27 @@ def acquire_source_audio(
             check=True,
         )
     else:
-        shutil.copy2(raw_wav, ctx.input_wav)
+        # 无论来自 URL、抖音还是本地文件，统一标准化为 44.1kHz 立体声 32-bit float
+        subprocess.run(
+            [
+                ctx.ffmpeg_bin,
+                "-y",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-i",
+                str(raw_wav),
+                "-vn",
+                "-acodec",
+                "pcm_f32le",
+                "-ar",
+                "44100",
+                "-ac",
+                "2",
+                str(ctx.input_wav),
+            ],
+            check=True,
+        )
 
     ctx.song_title = song_title
     clip_dur = get_audio_duration(ctx.input_wav, ctx.ffprobe_bin) or 0.0
@@ -228,7 +251,7 @@ def build_blended_clean_vocals(
                 "-map",
                 "[out]",
                 "-acodec",
-                "pcm_s16le",
+                "pcm_f32le",
                 "-ar",
                 "44100",
                 "-ac",
@@ -250,7 +273,7 @@ def build_blended_clean_vocals(
                 "-af",
                 f"highpass=f=65{gate_suffix}",
                 "-acodec",
-                "pcm_s16le",
+                "pcm_f32le",
                 "-ar",
                 "44100",
                 "-ac",
@@ -264,7 +287,7 @@ def build_blended_clean_vocals(
     peak = float(np.max(np.abs(audio_data))) if audio_data.size else 0.0
     if peak > 0.794:
         audio_data = audio_data * (0.794 / peak)
-        sf.write(str(out_wav), audio_data, sr, subtype="PCM_16")
+        sf.write(str(out_wav), audio_data, sr, subtype="FLOAT")
     return out_wav
 
 
@@ -318,8 +341,8 @@ def rescue_solo_backing_spans(
     vy_new[:n] = vy[:n] + transfer
     by_new[:n] = by[:n] - transfer
 
-    sf.write(str(vocals_wav), vy_new, vsr, subtype="PCM_16")
-    sf.write(str(backing_wav), by_new, bsr, subtype="PCM_16")
+    sf.write(str(vocals_wav), vy_new.astype(np.float32), vsr, subtype="FLOAT")
+    sf.write(str(backing_wav), by_new.astype(np.float32), bsr, subtype="FLOAT")
 
     total_sec = sum(float(sp["duration_sec"]) for sp in spans)
     preview = ", ".join(f"{sp['start_sec']:.1f}~{sp['end_sec']:.1f}s" for sp in spans[:5])
@@ -416,7 +439,7 @@ def rescue_dereverb_dropouts(
 
     dy_new = dy.copy()
     dy_new[:n] = dy[:n] * (1.0 - mask[:, None]) + vy[:n] * mask[:, None]
-    sf.write(str(dereverb_wav), dy_new, dsr, subtype="PCM_16")
+    sf.write(str(dereverb_wav), dy_new.astype(np.float32), dsr, subtype="FLOAT")
 
     total_sec = sum(sp["duration_sec"] for sp in spans)
     preview = ", ".join(f"{sp['start_sec']:.1f}~{sp['end_sec']:.1f}s" for sp in spans[:5])
@@ -438,8 +461,11 @@ class Roformer4StemSeparator(SeparatorPlugin):
 
         roformer_model = params.get("roformer_model", BS_ROFORMER_MODEL)
         karaoke_model = params.get("karaoke_model", KARAOKE_MODEL)
-        dereverb_model = params.get("dereverb_model", DEREVERB_MODEL)
+        default_der = DEREVERB_ECHO_MODEL if bool(params.get("dereverb_echo", False)) else DEREVERB_MODEL
+        dereverb_model = params.get("dereverb_model", default_der)
         dereverb_blend = float(params.get("dereverb_blend", 0.85))
+        debleed_inst = bool(params.get("debleed_inst", False))
+        extract_aspiration = bool(params.get("extract_aspiration", False))
 
         mdxc_params = {
             "segment_size": 256,
@@ -528,7 +554,7 @@ class Roformer4StemSeparator(SeparatorPlugin):
                     "-map",
                     "[out]",
                     "-acodec",
-                    "pcm_s16le",
+                    "pcm_f32le",
                     "-ar",
                     "44100",
                     "-ac",
@@ -587,9 +613,59 @@ class Roformer4StemSeparator(SeparatorPlugin):
             if rescued_der:
                 ctx.metadata["rescued_dereverb_dropout_spans"] = rescued_der
 
+        # 3b. 可选伴奏二次去人声渗漏 (debleed_inst)
+        if debleed_inst and ctx.instrumental_base_wav.is_file():
+            debleed_model = params.get("debleed_model", DEBLEED_MODEL)
+            print(f"[*] [Debleed] 对纯伴奏执行二次去渗漏: {debleed_model}")
+            sep_db = Separator(
+                output_dir=str(ctx.job_dir),
+                model_file_dir=str(SEPARATOR_MODEL_DIR),
+                output_format="WAV",
+                normalization_threshold=0.9,
+                use_autocast=True,
+                chunk_duration=60,
+                mdxc_params=mdxc_params,
+            )
+            sep_db.load_model(model_filename=debleed_model)
+            out_db = sep_db.separate(str(ctx.instrumental_base_wav))
+            del sep_db
+            free_cuda_cache()
+            for f in out_db:
+                fp = Path(f) if Path(f).is_absolute() else (ctx.job_dir / f)
+                nl = fp.name.lower()
+                if any(k in nl for k in ("clean", "no_bleed", "debleed", "instrumental", "dry")):
+                    shutil.move(str(fp), str(ctx.instrumental_base_wav))
+                    break
+
+        # 3c. 可选气口/呼吸轨剥离 (aspiration.wav)，供混音期独立控制呼吸感
+        aspiration_wav = ctx.job_dir / "aspiration.wav"
+        if extract_aspiration and raw_der.is_file():
+            asp_model = params.get("aspiration_model", ASPIRATION_MODEL)
+            print(f"[*] [Aspiration] 剥离人声气口轨: {asp_model}")
+            sep_asp = Separator(
+                output_dir=str(ctx.job_dir),
+                model_file_dir=str(SEPARATOR_MODEL_DIR),
+                output_format="WAV",
+                normalization_threshold=0.9,
+                use_autocast=True,
+                chunk_duration=60,
+                mdxc_params=mdxc_params,
+            )
+            sep_asp.load_model(model_filename=asp_model)
+            out_asp = sep_asp.separate(str(raw_der))
+            del sep_asp
+            free_cuda_cache()
+            for f in out_asp:
+                fp = Path(f) if Path(f).is_absolute() else (ctx.job_dir / f)
+                nl = fp.name.lower()
+                if "aspiration" in nl or "breath" in nl:
+                    shutil.move(str(fp), str(aspiration_wav))
+                elif "other" in nl or "vocal" in nl:
+                    shutil.move(str(fp), str(raw_der))
+
         build_blended_clean_vocals(ctx, dereverb_blend=dereverb_blend, out_wav=ctx.clean_vocals_wav)
         print(f"[✓] 四轨分离完成 | 耗时: {time.perf_counter() - t0:.2f}s")
-        return {
+        stems = {
             "clean_vocals": ctx.clean_vocals_wav,
             "dereverb_raw": raw_der,
             "vocals": ctx.vocals_wav,
@@ -598,3 +674,6 @@ class Roformer4StemSeparator(SeparatorPlugin):
             "instrumental_base": ctx.instrumental_base_wav,
             "instrumental": ctx.instrumental_wav,
         }
+        if aspiration_wav.is_file():
+            stems["aspiration"] = aspiration_wav
+        return stems
