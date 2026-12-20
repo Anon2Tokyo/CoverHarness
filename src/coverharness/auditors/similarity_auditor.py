@@ -88,16 +88,61 @@ class SpeakerSimilarityAuditor(AuditorPlugin):
             def _embed(arr_16k: np.ndarray) -> Optional[np.ndarray]:
                 if len(arr_16k) < 16000:
                     return None
+                # 提取连续完整活跃乐句（每段 >= 0.4s，拼接上限 35s），严禁按 10ms 帧跳采破坏语音波形相位与 fbank 连续性
                 hop = 160
                 nf = len(arr_16k) // hop
                 rms = np.sqrt(np.mean(arr_16k[: nf * hop].reshape(nf, hop) ** 2, axis=1))
-                active_idx = np.where(rms >= max(float(np.percentile(rms, 85)) * 0.15, 0.01))[0]
-                if len(active_idx) < 50:
+                active = rms >= max(float(np.percentile(rms, 85)) * 0.15, 0.01)
+                if int(active.sum()) < 50:
                     return None
-                if len(active_idx) > 2500:
-                    active_idx = active_idx[np.linspace(0, len(active_idx) - 1, 2500, dtype=int)]
-                chunks = [arr_16k[i * hop : (i + 1) * hop] for i in active_idx]
-                voiced = np.concatenate(chunks).astype(np.float32)
+                # 填补 < 0.25s 短间隙保持乐句连续
+                filled = active.copy()
+                i = 0
+                while i < nf:
+                    if not filled[i]:
+                        j = i
+                        while j < nf and not filled[j]:
+                            j += 1
+                        if i > 0 and j < nf and (j - i) < 25:
+                            filled[i:j] = True
+                        i = j
+                    else:
+                        i += 1
+                segs = []
+                in_s, s0 = False, 0
+                for idx_f, flag in enumerate(filled):
+                    if flag and not in_s:
+                        s0, in_s = idx_f, True
+                    elif not flag and in_s:
+                        if idx_f - s0 >= 30:
+                            segs.append((s0 * hop, idx_f * hop))
+                        in_s = False
+                if in_s and (nf - s0) >= 30:
+                    segs.append((s0 * hop, nf * hop))
+                if not segs:
+                    voiced = arr_16k[: min(len(arr_16k), 35 * 16000)].astype(np.float32)
+                else:
+                    # 均匀抽取完整乐句段至多 35s（保留每段内部 100% 原始连续波形）
+                    max_samples = 35 * 16000
+                    total_s = sum(b - a for a, b in segs)
+                    if total_s <= max_samples:
+                        voiced = np.concatenate([arr_16k[a:b] for a, b in segs]).astype(np.float32)
+                    else:
+                        chosen = []
+                        acc = 0
+                        per_seg_cap = max(int(2.5 * 16000), max_samples // max(len(segs), 1))
+                        for a, b in segs:
+                            take = min(b - a, per_seg_cap, max_samples - acc)
+                            if take >= 8000:
+                                mid = (a + b) // 2
+                                sa = max(a, mid - take // 2)
+                                chosen.append(arr_16k[sa : sa + take])
+                                acc += take
+                            if acc >= max_samples:
+                                break
+                        voiced = np.concatenate(chosen).astype(np.float32) if chosen else arr_16k[:max_samples].astype(np.float32)
+                if len(voiced) < 8000:
+                    return None
                 t = torch.from_numpy(voiced).unsqueeze(0).to(device)
                 feat = torchaudio.compliance.kaldi.fbank(t, num_mel_bins=80, dither=0, sample_frequency=16000)
                 feat = feat - feat.mean(dim=0, keepdim=True)
