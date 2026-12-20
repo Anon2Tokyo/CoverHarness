@@ -334,3 +334,121 @@ class SpeakerSimilarityAuditor(AuditorPlugin):
                 "section_vs_default_similarity": section_sims_vs_default,
             },
         }
+
+
+@AUDITORS.register("post_dsp_speaker_similarity_auditor")
+class PostDspSpeakerSimilarityAuditor(AuditorPlugin):
+    """
+    Stage 3 混音后（Post-DSP 干声）声纹保真与音色漂移审计：
+    专门检测混音链（EQ/饱和/共振抑制/去齿音/并行压缩）之后、混入伴奏与混响之前的 dry_vocal_wav，
+    避免伴奏污染 CAM++ 特征，同时对比 Stage 2 裸干声量化 dsp_timbre_drift，防止后期 DSP 把角色音色磨变形。
+    """
+
+    description = "混音后 Post-DSP 干声声纹保真质检：量化 DSP 链前后音色漂移量 (dsp_timbre_drift)，防止后期磨丢角色特征"
+
+    def audit(
+        self,
+        ctx: JobContext,
+        targets: Dict[str, Any],
+        params: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        cfg = dict(params or {})
+        max_timbre_drop = abs(float(cfg.get("max_timbre_drop", 0.045)))
+
+        dry_path: Optional[Path] = None
+        if targets.get("dry_vocal_wav"):
+            cand = Path(str(targets["dry_vocal_wav"]))
+            if cand.is_file() and cand.stat().st_size > 10000:
+                dry_path = cand
+        if dry_path is None:
+            for name in ("dsp_90_vi_match_dry.wav", "dsp_section_blended_dry_vocal.wav"):
+                cand = ctx.job_dir / name
+                if cand.is_file() and cand.stat().st_size > 10000:
+                    dry_path = cand
+                    break
+        if dry_path is None:
+            return {
+                "passed": True,
+                "warnings": [],
+                "repair_hints": [],
+                "metrics": {"skipped": "未找到 Post-DSP 干声 (dry_vocal_wav)，跳过混音后声纹保真审计"},
+            }
+
+        base_rep = SpeakerSimilarityAuditor().audit(
+            ctx,
+            {**targets, "converted_wav": dry_path},
+            params=cfg,
+        )
+        base_metrics = base_rep.get("metrics") or {}
+        if base_metrics.get("skipped"):
+            return base_rep
+
+        post_sim = float(base_metrics.get("overall_cosine_similarity", 0.0))
+        post_sec = base_metrics.get("section_cosine_similarity") or {}
+
+        # 读取 Stage 2 裸干声基线（支持 targets 显式注入或自动从 vocal_audit.json 加载）
+        pre_sim: Optional[float] = None
+        pre_sec: Dict[str, float] = {}
+        if targets.get("pre_dsp_similarity") is not None:
+            pre_sim = float(targets["pre_dsp_similarity"])
+        elif ctx.vocal_audit_path.is_file():
+            try:
+                va = json.loads(ctx.vocal_audit_path.read_text(encoding="utf-8-sig"))
+                sim_m = ((va.get("reports") or {}).get("speaker_similarity_auditor") or {}).get("metrics") or {}
+                if sim_m.get("overall_cosine_similarity") is not None:
+                    pre_sim = float(sim_m["overall_cosine_similarity"])
+                if isinstance(sim_m.get("section_cosine_similarity"), dict):
+                    pre_sec = {k: float(v) for k, v in sim_m["section_cosine_similarity"].items()}
+            except Exception:
+                pre_sim = None
+
+        drift: Optional[float] = round(post_sim - pre_sim, 4) if pre_sim is not None else None
+        sec_drift: Dict[str, float] = {}
+        for k, pv in post_sec.items():
+            if k in pre_sec:
+                sec_drift[k] = round(float(pv) - float(pre_sec[k]), 4)
+
+        warnings = list(base_rep.get("warnings") or [])
+        repair_hints = list(base_rep.get("repair_hints") or [])
+
+        if drift is not None and drift < -max_timbre_drop:
+            warnings.append(
+                f"混音 DSP 链导致声纹相似度显著漂移下降 ({drift:+.4f}, Stage2={pre_sim:.4f} -> Post-DSP={post_sim:.4f}，"
+                f"容忍下限 -{max_timbre_drop:.3f})，疑似 EQ/饱和/共振抑制下手过重磨掉了目标角色特征"
+            )
+            repair_hints.append(
+                {
+                    "param_path": "mix.vocal_chain[dynamic_resonance_tamer].depth",
+                    "action": "decrease",
+                    "suggested_delta": -0.15,
+                    "bounds": [0.20, 0.70],
+                    "reason": (
+                        f"Post-DSP 声纹漂移 {drift:+.4f} 超阈值，建议降低 dynamic_resonance_tamer.depth、"
+                        f"收轻 tube_warmth.drive 或检查 vocal_eq_dynamics 是否过度削减角色核心共振区"
+                    ),
+                    "spans": [],
+                }
+            )
+
+        for st, sd in sec_drift.items():
+            if sd < -(max_timbre_drop + 0.015):
+                warnings.append(
+                    f"段落 '{st}' 混音 DSP 声纹漂移过大 ({sd:+.4f})，建议检查 mix.section_overrides.{st} 参数是否过激"
+                )
+
+        return {
+            "passed": len(warnings) == 0,
+            "warnings": warnings,
+            "repair_hints": repair_hints,
+            "metrics": {
+                "evaluated_dry_vocal": dry_path.name,
+                "post_dsp_cosine_similarity": post_sim,
+                "post_dsp_vs_default_similarity": base_metrics.get("overall_vs_default_similarity"),
+                "post_dsp_best_ref": base_metrics.get("overall_best_ref"),
+                "post_dsp_section_similarity": post_sec,
+                "pre_dsp_cosine_similarity": pre_sim,
+                "dsp_timbre_drift": drift,
+                "dsp_section_timbre_drift": sec_drift,
+                "evaluated_refs": base_metrics.get("evaluated_refs", []),
+            },
+        }

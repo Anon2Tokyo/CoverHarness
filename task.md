@@ -341,3 +341,14 @@
   - 在 `workspace/paomo_nina_v40/` 编写 V4.0 `recipe.json` 启用全部 M13–M15 新特性，通过 `vocal_audit.json` 与 `mix_audit.json`（全项 PASS，Audiobox `CE=7.305`、`PQ=8.085`、CAM++ `0.796`）。
 - [x] **M16.2 `coverharness blind-pack --mode ab_blind` 随机盲听 PK 现役冠军 V3.2**
   - 切出覆盖主歌、1:07 过渡、2:35 拖腔、2:56 摇滚大高潮与 3:54 尾声轻唱的 5 组双盲切片，由零上下文 `blind-audio-critic` 亲耳裁决：V4.0（`track_B`）以 **5:0 全段完胜（8.2 vs 7.1）** 击败 V3.2（`track_A`）。
+
+---
+
+## M17：全链路三道音色保真防线（Post-DSP 声纹漂移审计 + `blind-pack` 自动附带本尊原声）
+
+- [x] **M17.1 新增 Stage 3 `post_dsp_speaker_similarity_auditor` 混音后声纹保真审计**
+  - 文件：`src/coverharness/auditors/similarity_auditor.py`、`src/coverharness/auditors/__init__.py`、`src/coverharness/cli.py`、`src/coverharness/recipe.py`
+  - 改动：对 Stage 3 混音链产出的 `dry_vocal_wav`（过完所有 EQ/饱和/共振抑制/去齿音/并压、未混伴奏避免污染）运行 CAM++ 声纹审计，并与 Stage 2 `vocal_audit.json` 基线计算 `dsp_timbre_drift` 漂移量，防止后期 DSP 把目标角色特征磨平。
+- [x] **M17.2 `coverharness blind-pack` 自动附带目标角色本尊参考干声（`char_ref_*.mp3`）并升级 `SKILL.md` 双轨盲审协议**
+  - 文件：`src/coverharness/blind.py`、`src/coverharness/cli.py`、`skills/coverharness/SKILL.md`、`tests/test_harness_core.py`
+  - 改动：`blind-pack` 自动读取角色并脱敏导出 2–3 档本尊原声 `char_ref_*.mp3` 供盲听评委贴脸核验像度，实现「听感耐听度 + 本尊像度」一次双轨终审。

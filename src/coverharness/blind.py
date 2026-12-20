@@ -97,6 +97,53 @@ def select_blind_audit_windows(
     ]
 
 
+def _resolve_character_ref_clips(
+    job_root: Path,
+    character: Optional[str] = None,
+    max_refs: int = 3,
+) -> Tuple[Optional[str], List[Tuple[str, Path]]]:
+    """自动识别当前任务的目标角色，并挑选最具代表性的本尊真实参考干声（soft / default / belt / high）。"""
+    char_name = str(character).strip() if character else ""
+    if not char_name:
+        for meta_name in ("recipe.json", "job_meta.json"):
+            mp = job_root / meta_name
+            if mp.is_file():
+                try:
+                    data = json.loads(mp.read_text(encoding="utf-8-sig"))
+                    if isinstance(data, dict) and data.get("character"):
+                        char_name = str(data["character"]).strip()
+                        break
+                except Exception:
+                    continue
+    if not char_name:
+        return None, []
+
+    try:
+        from .character import load_character_profile, resolve_seedvc_ref
+
+        prof = load_character_profile(char_name)
+    except Exception:
+        return char_name, []
+
+    refs_map = prof.get("refs") if isinstance(prof.get("refs"), dict) else {}
+    picked: List[Tuple[str, Path]] = []
+    seen = set()
+    priority = ("soft", "default", "belt", "high", "mid")
+    for rk in priority:
+        if len(picked) >= max_refs:
+            break
+        if refs_map and rk not in refs_map and rk != "default":
+            continue
+        try:
+            rp = resolve_seedvc_ref(prof, ref_key=rk)
+            if rp.is_file() and str(rp.resolve()) not in seen:
+                seen.add(str(rp.resolve()))
+                picked.append((rk, rp.resolve()))
+        except Exception:
+            continue
+    return char_name, picked
+
+
 def pack_blind_audit_clips(
     job_dir: Path,
     candidate_path: Path,
@@ -105,9 +152,12 @@ def pack_blind_audit_clips(
     out_dir: Optional[Path] = None,
     clip_sec: float = 22.0,
     bitrate: str = "192k",
+    character: Optional[str] = None,
+    include_char_refs: bool = True,
 ) -> Dict[str, Any]:
     """
     导出匿名脱敏盲听切片（支持单曲盲审 single 与随机洗牌 A/B 盲听 PK ab_blind）。
+    默认同时导出目标角色 2-3 档真实本尊参考干声 (char_ref_*.mp3)，支持「听感耐听度 + 本尊像度」双轨盲审。
     """
     job_root = Path(job_dir).expanduser().resolve()
     cand_p = Path(candidate_path).expanduser().resolve()
@@ -202,10 +252,43 @@ def pack_blind_audit_clips(
             tag_files.append(str(dst))
         blind_clips[tag] = tag_files
 
+    # 自动导出目标角色本尊参考干声 (char_ref_*.mp3)，供盲听评委贴脸核验声纹像度
+    char_ref_clips: Dict[str, str] = {}
+    resolved_char: Optional[str] = None
+    if include_char_refs:
+        resolved_char, char_refs = _resolve_character_ref_clips(job_root, character=character, max_refs=3)
+        for rk, rp in char_refs:
+            dst = clips_dir / f"char_ref_{rk}.mp3"
+            subprocess.run(
+                [
+                    ffmpeg_bin,
+                    "-y",
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-t",
+                    "12.0",
+                    "-i",
+                    str(rp),
+                    "-map_metadata",
+                    "-1",
+                    "-b:a",
+                    bitrate,
+                    "-ar",
+                    "44100",
+                    "-ac",
+                    "2",
+                    str(dst),
+                ],
+                check=True,
+            )
+            char_ref_clips[rk] = str(dst)
+
     # 谜底严格存放在 clips_dir 之外的父工作目录，确保盲听子代理不会误读谜底
     secret_key_path = job_root / "blind_audit_key.json"
     key_payload = {
         "mode": mode,
+        "character": resolved_char,
         "clips_dir": str(clips_dir),
         "windows": [{"name": n, "start_sec": s, "duration_sec": d} for n, s, d in windows],
         "mapping": mapping,
@@ -214,8 +297,10 @@ def pack_blind_audit_clips(
 
     return {
         "mode": mode,
+        "character": resolved_char,
         "clips_dir": str(clips_dir),
         "secret_key_path": str(secret_key_path),
         "windows": key_payload["windows"],
         "blind_clips": blind_clips,
+        "character_refs": char_ref_clips,
     }

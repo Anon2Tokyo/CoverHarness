@@ -1886,6 +1886,83 @@ def test_m15_erb_ms_spectral_unmask_and_pitch_auditor_hint(tmp_path: Path):
     assert not any(h["param_path"] == "convert.params.f0_method" for h in prep["repair_hints"])
 
 
+def test_m17_post_dsp_speaker_similarity_and_blind_pack_char_refs(tmp_path: Path):
+    from coverharness.blind import pack_blind_audit_clips
+    from coverharness.cli import build_parser
+
+    sr = 44100
+    dur = 2.0
+    t = np.linspace(0.0, dur, int(sr * dur), endpoint=False, dtype=np.float32)
+
+    # 1. 构造模拟角色目录 + 参考干声 + Post-DSP 干声，验证 dsp_timbre_drift 正常 PASS 与跌落告警
+    char_dir = tmp_path / "mock_char"
+    char_dir.mkdir()
+    ref_p = char_dir / "ref_default.wav"
+    dry_ok = tmp_path / "dsp_90_vi_match_dry.wav"
+    dry_bad = tmp_path / "dry_over_processed.wav"
+    sf.write(str(ref_p), (0.25 * np.sin(2.0 * np.pi * 350.0 * t)).astype(np.float32), sr, subtype="FLOAT")
+    sf.write(str(dry_ok), (0.25 * np.sin(2.0 * np.pi * 355.0 * t)).astype(np.float32), sr, subtype="FLOAT")
+    sf.write(str(dry_bad), (0.25 * np.sin(2.0 * np.pi * 120.0 * t)).astype(np.float32), sr, subtype="FLOAT")
+
+    char_profile = {
+        "character": "mock_char",
+        "_char_dir": str(char_dir),
+        "refs": {"default": "ref_default.wav"},
+    }
+    # 写入 Stage 2 基线 vocal_audit.json (0.80)
+    (tmp_path / "vocal_audit.json").write_text(
+        json.dumps(
+            {
+                "reports": {
+                    "speaker_similarity_auditor": {
+                        "metrics": {"overall_cosine_similarity": 0.80, "section_cosine_similarity": {}}
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    def _mock_embed(arr_16k: np.ndarray) -> np.ndarray:
+        # 按主频粗分向量：ref (~350Hz) -> [1, 0], dry_ok (~355Hz) -> [0.99, 0.14] (~0.99), dry_bad (~120Hz) -> [0.68, 0.73] (~0.68)
+        S = np.abs(np.fft.rfft(arr_16k * np.hanning(len(arr_16k))))
+        freqs = np.fft.rfftfreq(len(arr_16k), d=1.0 / 16000.0)
+        dom = float(freqs[int(np.argmax(S))])
+        if dom > 250.0:
+            return np.array([0.80, 0.60], dtype=np.float32) if abs(dom - 350.0) < 2.0 else np.array([0.79, 0.61], dtype=np.float32)
+        return np.array([0.15, 0.988], dtype=np.float32)
+
+    ctx = JobContext(job_dir=tmp_path, ffmpeg_bin="ffmpeg", ffprobe_bin="ffprobe")
+    aud = AUDITORS.create("post_dsp_speaker_similarity_auditor")
+
+    rep_ok = aud.audit(
+        ctx,
+        {"dry_vocal_wav": dry_ok, "character_profile": char_profile},
+        {"_embed_fn": _mock_embed, "max_timbre_drop": 0.045},
+    )
+    assert rep_ok["passed"] is True
+    assert rep_ok["metrics"]["pre_dsp_cosine_similarity"] == 0.80
+    assert rep_ok["metrics"]["dsp_timbre_drift"] >= -0.02
+
+    rep_bad = aud.audit(
+        ctx,
+        {"dry_vocal_wav": dry_bad, "character_profile": char_profile},
+        {"_embed_fn": _mock_embed, "max_timbre_drop": 0.045},
+    )
+    assert rep_bad["passed"] is False
+    assert rep_bad["metrics"]["dsp_timbre_drift"] < -0.045
+    assert any("dynamic_resonance_tamer" in h["param_path"] for h in rep_bad["repair_hints"])
+
+    # 2. recipe 模板默认启用 post_dsp_speaker_similarity_auditor & blind-pack CLI 参数解析
+    tpl = build_recipe_template("nina", engine="seed_vc")
+    assert "post_dsp_speaker_similarity_auditor" in tpl["audit"]["mix_auditors"]
+    args = build_parser().parse_args(
+        ["blind-pack", "--job-dir", str(tmp_path), "--candidate", str(dry_ok), "--character", "nina"]
+    )
+    assert args.character == "nina" and args.no_char_refs is False
+
+
+
 
 
 

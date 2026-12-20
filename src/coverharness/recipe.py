@@ -356,6 +356,9 @@ def build_recipe_template(character: str, engine: str = "rvc_v2") -> Dict[str, A
                 "pitch_f0_auditor",
                 "speaker_similarity_auditor",
             ],
-            "mix_auditors": ["mix_reference_auditor"],
+            "mix_auditors": [
+                "mix_reference_auditor",
+                "post_dsp_speaker_similarity_auditor",
+            ],
         },
     }

@@ -72,13 +72,14 @@ Act as the studio producer and parameter orchestrator for **CoverHarness V4.0** 
 ### 3. Stage 2–4: Convert, Mix & `MixCritic` Self-Healing Loop
 
 - Run `coverharness convert --job-dir "<JOB_DIR>" --recipe "<JOB_DIR>/recipe.json"` and inspect `vocal_audit.json` (4 core auditors + optional `singmos_auditor`).
-- Run `coverharness mix --job-dir "<JOB_DIR>" --recipe "<JOB_DIR>/recipe.json"` and inspect `mix_audit.json` (`mix_reference_auditor` checking LUFS, True Peak, LRA, **PSR ≥ 6.5 dB**, **full & <150Hz stereo phase correlation**, **post-carve masking**, **post-DSP sibilance**, **`2.0–4.2kHz` narrowband ear-fatigue delta**, V/I balance, reverb W/D, LTAS tilt + optional `audiobox_mix_auditor`).
+- Run `coverharness mix --job-dir "<JOB_DIR>" --recipe "<JOB_DIR>/recipe.json"` and inspect `mix_audit.json` (`mix_reference_auditor` checking LUFS, True Peak, LRA, **PSR ≥ 6.5 dB**, **full & <150Hz stereo phase correlation**, **post-carve masking**, **post-DSP sibilance**, **`2.0–4.2kHz` narrowband ear-fatigue delta**, V/I balance, reverb W/D, LTAS tilt + **`post_dsp_speaker_similarity_auditor`** verifying `dry_vocal_wav` post-DSP speaker similarity and `dsp_timbre_drift >= -0.045` so EQ/saturation/resonance taming never erases character timbre + optional `audiobox_mix_auditor`).
 - **Follow top-level `repair_hints[]` with controlled single-variable edits**: never stack 5+ aggressive boosts at once, and never treat tiny Audiobox `PQ` deltas (`±0.05`) or high CAM++ alone as proof of better human listenability.
-- **Stage 4b: Mandatory Zero-Context Blind Subagent Listening Gate (`blind-pack`)**:
+- **Stage 4b: Mandatory Zero-Context Dual-Track Blind Subagent Listening Gate (`blind-pack`)**:
+  - `coverharness blind-pack` automatically bundles anonymized target-character reference vocals (`char_ref_*.mp3`, 2–3 tiers) alongside `orig_*.mp3` and the cover clips so every blind review audits **both (1) musicality/mix quality vs `orig_*` AND (2) real character timbre likeness vs `char_ref_*`**.
   - **First cover of a new song (Single-Track Mode)**:
     `coverharness blind-pack --job-dir "<JOB_DIR>" --candidate "<OUTPUT_MP3>"`
-    Spawn a fresh zero-context `blind-audio-critic` subagent with ONLY the anonymized `orig_*.mp3` and `candidate_*.mp3` clip paths (never pass `recipe.json`, version labels, or scores). Deliver only if no `P0` listening defects (metallic/plastic high-note breakdown, 2–4.5kHz harsh pasted-on glare, jarring section jump, severe articulation blur) are reported.
+    Spawn a fresh zero-context `blind-audio-critic` subagent with ONLY `orig_*.mp3`, `char_ref_*.mp3`, and `candidate_*.mp3` clip paths (never pass `recipe.json`, version labels, or scores). Deliver only if no `P0` listening defects are reported AND character likeness passes (`>= 7.0/10` vs `char_ref_*`).
   - **Refinement / V2+ iteration (Randomized A/B PK Mode — Anti-Regression Veto)**:
     `coverharness blind-pack --job-dir "<JOB_DIR>" --candidate "<NEW_MP3>" --baseline "<OLD_MP3>"`
-    Pass ONLY `orig_*`, `track_A_*`, and `track_B_*` to the zero-context blind subagent (keep `blind_audit_key.json` hidden from the subagent). Unmask after verdict: **the new version MUST win the blind A/B PK to replace the baseline!**
+    Pass ONLY `orig_*`, `char_ref_*`, `track_A_*`, and `track_B_*` to the zero-context blind subagent (keep `blind_audit_key.json` hidden from the subagent). Unmask after verdict: **the new version MUST win on listenability WITHOUT regressing character likeness to replace the baseline!**
 - Standalone audit anytime: `coverharness audit --job-dir "<JOB_DIR>" --stage <prep|convert|mix|all> [--recipe "<JOB_DIR>/recipe.json"]`.

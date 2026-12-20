@@ -651,6 +651,11 @@ def cmd_mix(args: argparse.Namespace) -> None:
 
     # 5. 自动触发成品验收门禁（绝不拿 pre_master_wav 冒充最终成品）
     auditor_names = recipe.get("audit", {}).get("mix_auditors", ["mix_reference_auditor"])
+    mix_char_profile = None
+    try:
+        mix_char_profile = load_character_profile(character)
+    except FileNotFoundError:
+        mix_char_profile = None
     reports: Dict[str, Any] = {}
     all_passed = True
     all_warnings: List[str] = []
@@ -668,6 +673,9 @@ def cmd_mix(args: argparse.Namespace) -> None:
                 "carved_inst_wav": state.get("carved_inst_wav"),
                 "vocal_gain_db": float(balance_cfg.get("vocal_gain_db", 0.0)),
                 "inst_gain_db": float(balance_cfg.get("inst_gain_db", 0.0)),
+                "character_profile": mix_char_profile,
+                "convert_cfg": conv_cfg if isinstance(conv_cfg, dict) else {},
+                "engine": str(conv_cfg.get("engine", "")) if isinstance(conv_cfg, dict) else "",
             },
             params={"target_lufs": master_cfg.get("target_lufs", -14.0), "target_tp": master_cfg.get("target_tp", -1.0)},
         )
@@ -756,6 +764,7 @@ def cmd_audit(args: argparse.Namespace) -> None:
         reports: Dict[str, Any] = {}
         all_passed = True
         all_warnings: List[str] = []
+        conv_cfg_m = (recipe.get("convert") or {}) if recipe else {}
         for name in mix_auditors:
             rep = AUDITORS.create(name).audit(
                 ctx,
@@ -764,6 +773,9 @@ def cmd_audit(args: argparse.Namespace) -> None:
                     "eval_wav": mix_path if mix_path.suffix.lower() in (".wav", ".flac") else None,
                     "vocal_gain_db": float(balance_cfg.get("vocal_gain_db", 0.0)),
                     "inst_gain_db": float(balance_cfg.get("inst_gain_db", 0.0)),
+                    "character_profile": char_profile,
+                    "convert_cfg": conv_cfg_m if isinstance(conv_cfg_m, dict) else {},
+                    "engine": str(conv_cfg_m.get("engine", "")) if isinstance(conv_cfg_m, dict) else "",
                 },
                 params={
                     "target_lufs": master_cfg.get("target_lufs", -14.0),
@@ -796,6 +808,8 @@ def cmd_blind_pack(args: argparse.Namespace) -> None:
         out_dir=Path(args.out_dir) if args.out_dir else None,
         clip_sec=float(args.clip_sec),
         bitrate=str(args.bitrate),
+        character=args.character,
+        include_char_refs=not bool(args.no_char_refs),
     )
     log_banner(f"Stage 4b 盲听门禁匿名切片打包完成 (mode={res['mode']})")
     print(json.dumps(res, ensure_ascii=False, indent=2))
@@ -877,6 +891,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_bp.add_argument("--out-dir", default=None, help="可选匿名切片输出目录（默认 <job_dir>/blind_audit_clips）")
     p_bp.add_argument("--clip-sec", type=float, default=22.0, help="单段盲听切片时长（秒，默认 22.0）")
     p_bp.add_argument("--bitrate", default="192k", help="统一导出码率（默认 192k，防码率泄露）")
+    p_bp.add_argument("--character", default=None, help="可选目标角色名（默认从 recipe.json / job_meta.json 自动推断以导出本尊参考干声）")
+    p_bp.add_argument("--no-char-refs", action="store_true", help="跳过导出角色本尊参考干声 char_ref_*.mp3")
     p_bp.set_defaults(func=cmd_blind_pack)
 
     return parser
