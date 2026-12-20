@@ -268,6 +268,162 @@ def build_blended_clean_vocals(
     return out_wav
 
 
+def rescue_solo_backing_spans(
+    vocals_wav: Path,
+    backing_wav: Path,
+    min_duration_sec: float = 1.2,
+    fade_ms: float = 40.0,
+) -> list:
+    """
+    将 Karaoke 模型误分进 backing_vocals.wav 的独唱/说唱/戏腔区间以能量守恒的平滑交叉淡变迁回 vocals.wav，
+    并从 backing_vocals.wav 中等量扣除，避免后续压低和声时导致主唱段落消失。
+    """
+    import numpy as np
+    import soundfile as sf
+    from ..auditors.separation_auditor import detect_solo_backing_spans
+
+    spans = detect_solo_backing_spans(vocals_wav, backing_wav, min_duration_sec=min_duration_sec)
+    if not spans:
+        return []
+
+    vy, vsr = sf.read(str(vocals_wav), dtype="float32")
+    by, bsr = sf.read(str(backing_wav), dtype="float32")
+    if vsr != bsr:
+        return []
+    if vy.ndim == 1:
+        vy = np.stack([vy, vy], axis=1)
+    if by.ndim == 1:
+        by = np.stack([by, by], axis=1)
+
+    n = min(len(vy), len(by))
+    mask = np.zeros(n, dtype=np.float32)
+    fade_n = max(1, int(round(vsr * (fade_ms / 1000.0))))
+
+    for sp in spans:
+        s0 = max(0, int(round(float(sp["start_sec"]) * vsr)))
+        s1 = min(n, int(round(float(sp["end_sec"]) * vsr)))
+        if s1 <= s0:
+            continue
+        seg_mask = np.ones(s1 - s0, dtype=np.float32)
+        f = min(fade_n, (s1 - s0) // 2)
+        if f > 0:
+            ramp = 0.5 * (1.0 - np.cos(np.linspace(0.0, np.pi, f, dtype=np.float32)))
+            seg_mask[:f] = ramp
+            seg_mask[-f:] = ramp[::-1]
+        mask[s0:s1] = np.maximum(mask[s0:s1], seg_mask)
+
+    transfer = by[:n] * mask[:, None]
+    vy_new = vy.copy()
+    by_new = by.copy()
+    vy_new[:n] = vy[:n] + transfer
+    by_new[:n] = by[:n] - transfer
+
+    sf.write(str(vocals_wav), vy_new, vsr, subtype="PCM_16")
+    sf.write(str(backing_wav), by_new, bsr, subtype="PCM_16")
+
+    total_sec = sum(float(sp["duration_sec"]) for sp in spans)
+    preview = ", ".join(f"{sp['start_sec']:.1f}~{sp['end_sec']:.1f}s" for sp in spans[:5])
+    if len(spans) > 5:
+        preview += f" (+{len(spans) - 5} 处)"
+    print(f"[*] [Solo-Backing Rescue] 检测到 {len(spans)} 处误分独唱/说唱段落 (总计 {total_sec:.1f}s)，已平滑回迁主唱轨: {preview}")
+    return spans
+
+
+def rescue_dereverb_dropouts(
+    vocals_wav: Path,
+    dereverb_wav: Path,
+    min_duration_sec: float = 0.8,
+    fade_ms: float = 40.0,
+) -> list:
+    """
+    防止 Dereverb 模型将带重混响/电话音/合唱效果的主唱段落（如戏腔/说唱尾段）整段误判为纯混响而抹零：
+    当 vocals.wav 活跃响亮而 dereverb_raw.wav 同步暴跌 >= 16.5dB 且持续 >= min_duration_sec 时，
+    平滑回退混入原 vocals.wav 波形以保住完整人声。
+    """
+    import numpy as np
+    import soundfile as sf
+
+    if not (vocals_wav.is_file() and dereverb_wav.is_file()):
+        return []
+    vy, vsr = sf.read(str(vocals_wav), dtype="float32")
+    dy, dsr = sf.read(str(dereverb_wav), dtype="float32")
+    if vsr != dsr or vy.size == 0 or dy.size == 0:
+        return []
+    if vy.ndim == 1:
+        vy = np.stack([vy, vy], axis=1)
+    if dy.ndim == 1:
+        dy = np.stack([dy, dy], axis=1)
+
+    n = min(len(vy), len(dy))
+    vm = vy[:n].mean(axis=1)
+    dm = dy[:n].mean(axis=1)
+    hop = max(1, int(round(vsr * 0.05)))
+    nf = n // hop
+    if nf < 4:
+        return []
+
+    v_rms = np.sqrt(np.mean(vm[: nf * hop].reshape(nf, hop) ** 2, axis=1) + 1e-12)
+    d_rms = np.sqrt(np.mean(dm[: nf * hop].reshape(nf, hop) ** 2, axis=1) + 1e-12)
+    lead_act = v_rms >= max(float(np.percentile(v_rms, 85)) * 0.20, 0.01)
+    if int(lead_act.sum()) < 5:
+        return []
+    lead_ref = float(np.median(v_rms[lead_act]))
+
+    # 主唱响亮但去混响轨暴跌 >= 16.5dB (ratio <= 0.15)
+    raw_mask = (v_rms >= max(lead_ref * 0.22, 0.015)) & (d_rms <= v_rms * 0.15)
+    if not np.any(raw_mask):
+        return []
+
+    frame_sec = hop / float(vsr)
+    max_gap_frames = max(1, int(round(0.65 / frame_sec)))
+    mask_f = raw_mask.copy()
+    idx = np.where(mask_f)[0]
+    for k in range(len(idx) - 1):
+        gap = idx[k + 1] - idx[k] - 1
+        if 0 < gap <= max_gap_frames and np.all(d_rms[idx[k] + 1 : idx[k + 1]] <= lead_ref * 0.12):
+            mask_f[idx[k] + 1 : idx[k + 1]] = True
+
+    min_frames = max(2, int(round(min_duration_sec / frame_sec)))
+    spans = []
+    start = None
+    for i, flag in enumerate(mask_f):
+        if flag and start is None:
+            start = i
+        elif not flag and start is not None:
+            if i - start >= min_frames:
+                spans.append({"start_sec": round(start * frame_sec, 2), "end_sec": round(i * frame_sec, 2), "duration_sec": round((i - start) * frame_sec, 2)})
+            start = None
+    if start is not None and (nf - start) >= min_frames:
+        spans.append({"start_sec": round(start * frame_sec, 2), "end_sec": round(nf * frame_sec, 2), "duration_sec": round((nf - start) * frame_sec, 2)})
+
+    if not spans:
+        return []
+
+    mask = np.zeros(n, dtype=np.float32)
+    fade_n = max(1, int(round(vsr * (fade_ms / 1000.0))))
+    for sp in spans:
+        s0 = max(0, int(round(sp["start_sec"] * vsr)))
+        s1 = min(n, int(round(sp["end_sec"] * vsr)))
+        if s1 <= s0:
+            continue
+        seg = np.ones(s1 - s0, dtype=np.float32)
+        f = min(fade_n, (s1 - s0) // 2)
+        if f > 0:
+            ramp = 0.5 * (1.0 - np.cos(np.linspace(0.0, np.pi, f, dtype=np.float32)))
+            seg[:f] = ramp
+            seg[-f:] = ramp[::-1]
+        mask[s0:s1] = np.maximum(mask[s0:s1], seg)
+
+    dy_new = dy.copy()
+    dy_new[:n] = dy[:n] * (1.0 - mask[:, None]) + vy[:n] * mask[:, None]
+    sf.write(str(dereverb_wav), dy_new, dsr, subtype="PCM_16")
+
+    total_sec = sum(sp["duration_sec"] for sp in spans)
+    preview = ", ".join(f"{sp['start_sec']:.1f}~{sp['end_sec']:.1f}s" for sp in spans[:5])
+    print(f"[*] [Dereverb Dropout Rescue] 检测到 {len(spans)} 处去混响误抹段落 (总计 {total_sec:.1f}s)，已平滑回退保留主唱: {preview}")
+    return spans
+
+
 @SEPARATORS.register("roformer_4stem")
 class Roformer4StemSeparator(SeparatorPlugin):
     """BS-RoFormer + Mel-Band RoFormer Karaoke + Dereverb Mel-Band RoFormer 四轨高精分离插件"""
@@ -351,6 +507,10 @@ class Roformer4StemSeparator(SeparatorPlugin):
                     shutil.move(str(fp), str(ctx.backing_vocals_wav))
 
         if ctx.vocals_wav.is_file() and ctx.backing_vocals_wav.is_file():
+            if bool(params.get("rescue_solo_backing", True)):
+                rescued = rescue_solo_backing_spans(ctx.vocals_wav, ctx.backing_vocals_wav)
+                if rescued:
+                    ctx.metadata["rescued_solo_backing_spans"] = rescued
             subprocess.run(
                 [
                     ctx.ffmpeg_bin,
@@ -421,6 +581,11 @@ class Roformer4StemSeparator(SeparatorPlugin):
                 ):
                     shutil.move(str(fp), str(raw_der))
                     break
+
+        if bool(params.get("rescue_dereverb_dropouts", True)) and raw_der.is_file() and ctx.vocals_wav.is_file():
+            rescued_der = rescue_dereverb_dropouts(ctx.vocals_wav, raw_der)
+            if rescued_der:
+                ctx.metadata["rescued_dereverb_dropout_spans"] = rescued_der
 
         build_blended_clean_vocals(ctx, dereverb_blend=dereverb_blend, out_wav=ctx.clean_vocals_wav)
         print(f"[✓] 四轨分离完成 | 耗时: {time.perf_counter() - t0:.2f}s")

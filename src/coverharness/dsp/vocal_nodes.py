@@ -532,12 +532,29 @@ class DynamicDeEsserNode(DspNodePlugin):
         if isinstance(center_cfg, (int, float)):
             center_hz = float(center_cfg)
         else:
-            # 自动在 5800-9200Hz 扫描齿音能量主峰
-            n_fft = min(len(mono), sr * 20)
-            spec = np.abs(np.fft.rfft(mono[:n_fft] * np.hanning(n_fft))) ** 2
-            freqs = np.fft.rfftfreq(n_fft, d=1.0 / sr)
-            mask = (freqs >= 5800.0) & (freqs <= 9200.0)
-            center_hz = float(freqs[mask][int(np.argmax(spec[mask]))]) if np.any(mask) else 7200.0
+            # 在全曲人声活跃帧上做分帧平均功率谱 (Welch PSD) 扫描 5800-9200Hz 齿音主峰，避免前 20s 静音或单帧窄带毛刺误判
+            from scipy.ndimage import uniform_filter1d
+
+            n_fft = 2048
+            hop_scan = 512
+            if len(mono) >= n_fft:
+                n_frames = (len(mono) - n_fft) // hop_scan + 1
+                frames = np.lib.stride_tricks.as_strided(
+                    mono,
+                    shape=(n_frames, n_fft),
+                    strides=(mono.strides[0] * hop_scan, mono.strides[0]),
+                )
+                f_rms = np.sqrt(np.mean(frames ** 2, axis=1) + 1e-12)
+                act = f_rms >= max(float(np.percentile(f_rms, 85)) * 0.15, 0.005)
+                sel = frames[act] if int(act.sum()) >= 5 else frames
+                win = np.hanning(n_fft).astype(np.float32)
+                psd = np.mean(np.abs(np.fft.rfft(sel * win[None, :], axis=1)) ** 2, axis=0)
+                psd_smooth = uniform_filter1d(psd, size=5)
+                freqs = np.fft.rfftfreq(n_fft, d=1.0 / sr)
+                mask = (freqs >= 5800.0) & (freqs <= 9200.0)
+                center_hz = float(freqs[mask][int(np.argmax(psd_smooth[mask]))]) if np.any(mask) else 7200.0
+            else:
+                center_hz = 7200.0
 
         lo_hz = max(4500.0, center_hz - bw_hz * 0.5)
         hi_hz = min(nyq * 0.92, center_hz + bw_hz * 0.5)

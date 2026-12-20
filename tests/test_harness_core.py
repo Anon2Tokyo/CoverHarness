@@ -351,3 +351,112 @@ def test_p2_spectral_pocket_vi_matcher_and_separation_auditor(tmp_path: Path):
     y_pm, _ = sf.read(str(pm_wav), dtype="float32")
     side_pm = 0.5 * (y_pm[:, 0] - y_pm[:, 1])
     assert float(np.sqrt(np.mean(side_pm ** 2))) > 0.10, "16 频带 M/S 挖槽应完整保留 Side 立体声宽度"
+
+
+def test_v22_dsp_and_auditor_bugfixes(tmp_path: Path):
+    from coverharness.auditors.separation_auditor import detect_solo_backing_spans
+    from coverharness.env import resolve_ffmpeg
+    from coverharness.separators.roformer_4stem import rescue_solo_backing_spans
+
+    sr = 44100
+    ffmpeg_bin, ffprobe_bin = resolve_ffmpeg()
+    ctx = JobContext(job_dir=tmp_path, ffmpeg_bin=ffmpeg_bin, ffprobe_bin=ffprobe_bin)
+
+    # 1. SpectralPocketMixNode: 伴奏越响，中频让位应越深（而非倒挂）
+    t = np.linspace(0.0, 1.5, int(sr * 1.5), endpoint=False, dtype=np.float32)
+    voc = (0.25 * np.sin(2 * np.pi * 1000.0 * t)).astype(np.float32)
+    voc_st = np.stack([voc, voc], axis=1)
+    inst_quiet = np.stack([0.05 * np.sin(2 * np.pi * 1000.0 * t)] * 2, axis=1).astype(np.float32)
+    inst_loud = np.stack([0.40 * np.sin(2 * np.pi * 1000.0 * t)] * 2, axis=1).astype(np.float32)
+    v_wav = tmp_path / "p_voc.wav"
+    iq_wav = tmp_path / "p_inst_q.wav"
+    il_wav = tmp_path / "p_inst_l.wav"
+    sf.write(str(v_wav), voc_st, sr, subtype="FLOAT")
+    sf.write(str(iq_wav), inst_quiet, sr, subtype="FLOAT")
+    sf.write(str(il_wav), inst_loud, sr, subtype="FLOAT")
+
+    pm_q = DSP_NODES.create("spectral_pocket_mix").process(
+        ctx, {"vocal_wav": v_wav, "inst_wav": iq_wav}, {"vocal_gain_db": 0.0, "inst_gain_db": 0.0, "max_duck_db": 3.0}
+    )
+    yq, _ = sf.read(str(pm_q["pre_master_wav"]), dtype="float32")
+    duck_ratio_q = float(np.sqrt(np.mean((yq - voc_st) ** 2))) / float(np.sqrt(np.mean(inst_quiet ** 2)))
+
+    pm_l = DSP_NODES.create("spectral_pocket_mix").process(
+        ctx, {"vocal_wav": v_wav, "inst_wav": il_wav}, {"vocal_gain_db": 0.0, "inst_gain_db": 0.0, "max_duck_db": 3.0}
+    )
+    yl, _ = sf.read(str(pm_l["pre_master_wav"]), dtype="float32")
+    duck_ratio_l = float(np.sqrt(np.mean((yl - voc_st) ** 2))) / float(np.sqrt(np.mean(inst_loud ** 2)))
+    assert duck_ratio_l < duck_ratio_q, f"伴奏更响时应让位更多: loud={duck_ratio_l:.3f} vs quiet={duck_ratio_q:.3f}"
+
+    # 2. DynamicDeEsserNode: 前 21s 静音 + 21~23s 出现 7800Hz 齿音，应全曲扫频准确命中 ~7800Hz
+    t_long = np.linspace(0.0, 23.0, int(sr * 23.0), endpoint=False, dtype=np.float32)
+    sig_long = np.zeros_like(t_long)
+    s0, s1 = int(21.0 * sr), int(23.0 * sr)
+    sig_long[s0:s1] = 0.20 * np.sin(2 * np.pi * 500.0 * t_long[s0:s1]) + 0.18 * np.sin(2 * np.pi * 7800.0 * t_long[s0:s1])
+    long_wav = tmp_path / "late_sib.wav"
+    sf.write(str(long_wav), np.stack([sig_long, sig_long], axis=1), sr, subtype="FLOAT")
+    de_out = DSP_NODES.create("dynamic_deesser").process(
+        ctx, {"vocal_wav": long_wav, "_step_idx": 9}, {"center_hz": "auto", "threshold_db": -26.0, "max_reduction_db": -4.0}
+    )
+    y_de, _ = sf.read(str(de_out["vocal_wav"]), dtype="float32")
+    rms_before = float(np.sqrt(np.mean(sig_long[s0:s1] ** 2)))
+    rms_after = float(np.sqrt(np.mean(y_de[s0:s1, 0] ** 2)))
+    assert rms_after < rms_before * 0.95, "前 21s 静音后的齿音也应被全曲 Welch PSD 准确压制"
+
+    # 3. MixReferenceAuditor: 40000Hz 人声 vs 44100Hz 伴奏跨采样率不应跳过 masking_300_5000_db
+    v40 = np.sin(2 * np.pi * 800.0 * np.linspace(0.0, 1.5, int(40000 * 1.5), endpoint=False, dtype=np.float32)) * 0.25
+    v40_wav = tmp_path / "conv_40k.wav"
+    sf.write(str(v40_wav), v40, 40000, subtype="FLOAT")
+    rep_mix = AUDITORS.create("mix_reference_auditor").audit(
+        ctx, {"mix_path": str(il_wav), "vocal_wav": str(v40_wav), "inst_wav": str(il_wav)}
+    )
+    assert rep_mix["metrics"]["vocal_inst_masking_300_5000_db"] is not None
+
+    # 4. Solo-Backing Rescue: 仅回迁独唱说唱段，保留重叠和声与极轻背景和声
+    dur_sb = 6.0
+    t_sb = np.linspace(0.0, dur_sb, int(sr * dur_sb), endpoint=False, dtype=np.float32)
+    lead_sb = np.zeros_like(t_sb)
+    back_sb = np.zeros_like(t_sb)
+    # 0.2-1.8s: 正常主唱 + 重叠和声（不应回迁）
+    lead_sb[int(0.2 * sr) : int(1.8 * sr)] = 0.25 * np.sin(2 * np.pi * 440.0 * t_sb[int(0.2 * sr) : int(1.8 * sr)])
+    back_sb[int(0.2 * sr) : int(1.8 * sr)] = 0.12 * np.sin(2 * np.pi * 554.0 * t_sb[int(0.2 * sr) : int(1.8 * sr)])
+    # 2.5-3.8s: 主唱静音 + 和声轨出现大音量独唱/说唱（必须回迁）
+    back_sb[int(2.5 * sr) : int(3.8 * sr)] = 0.22 * np.sin(2 * np.pi * 330.0 * t_sb[int(2.5 * sr) : int(3.8 * sr)])
+    # 4.5-5.5s: 主唱静音 + 极轻氛围尾声（不应回迁）
+    back_sb[int(4.5 * sr) : int(5.5 * sr)] = 0.012 * np.sin(2 * np.pi * 660.0 * t_sb[int(4.5 * sr) : int(5.5 * sr)])
+
+    lv_wav = tmp_path / "sb_vocals.wav"
+    bv_wav = tmp_path / "sb_backing.wav"
+    sf.write(str(lv_wav), np.stack([lead_sb, lead_sb], axis=1), sr, subtype="PCM_16")
+    sf.write(str(bv_wav), np.stack([back_sb, back_sb], axis=1), sr, subtype="PCM_16")
+
+    spans = detect_solo_backing_spans(lv_wav, bv_wav)
+    assert len(spans) == 1 and 2.4 <= spans[0]["start_sec"] <= 2.6 and 3.7 <= spans[0]["end_sec"] <= 3.9
+
+    rescued = rescue_solo_backing_spans(lv_wav, bv_wav)
+    assert len(rescued) == 1
+    assert detect_solo_backing_spans(lv_wav, bv_wav) == []
+    lv_after, _ = sf.read(str(lv_wav), dtype="float32")
+    bv_after, _ = sf.read(str(bv_wav), dtype="float32")
+    # 2.5-3.8s 已回迁到主唱轨且从和声轨扣除
+    assert float(np.sqrt(np.mean(lv_after[int(2.6 * sr) : int(3.7 * sr)] ** 2))) > 0.12
+    assert float(np.sqrt(np.mean(bv_after[int(2.6 * sr) : int(3.7 * sr)] ** 2))) < 0.005
+    # 0.2-1.8s 重叠和声原封不动
+    assert float(np.sqrt(np.mean(bv_after[int(0.4 * sr) : int(1.6 * sr)] ** 2))) > 0.07
+    # 4.5-5.5s 轻声氛围尾声原封不动
+    assert float(np.sqrt(np.mean(lv_after[int(4.6 * sr) : int(5.4 * sr)] ** 2))) < 0.002
+
+    # 5. Dereverb Dropout Rescue: 防止去混响模型把重效果/戏腔主唱整段抹零
+    from coverharness.separators.roformer_4stem import rescue_dereverb_dropouts
+
+    der_sb = lv_after.copy()
+    # 人为抹零 2.5-3.8s 模拟 Dereverb 误抹
+    der_sb[int(2.5 * sr) : int(3.8 * sr)] = 0.0
+    der_wav = tmp_path / "sb_dereverb.wav"
+    sf.write(str(der_wav), der_sb, sr, subtype="PCM_16")
+    der_spans = rescue_dereverb_dropouts(lv_wav, der_wav)
+    assert len(der_spans) == 1
+    der_after, _ = sf.read(str(der_wav), dtype="float32")
+    assert float(np.sqrt(np.mean(der_after[int(2.6 * sr) : int(3.7 * sr)] ** 2))) > 0.12
+
+

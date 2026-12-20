@@ -132,23 +132,27 @@ class MixReferenceAuditor(AuditorPlugin):
 
                 vy, vsr = sf.read(str(voc_p), dtype="float32")
                 iy, isr = sf.read(str(inst_p), dtype="float32")
-                if vsr == isr:
-                    vm, im = _to_mono(vy), _to_mono(iy)
-                    nm = min(len(vm), len(im))
-                    if nm >= vsr:
-                        nyq = vsr * 0.5
-                        sos = butter(2, [300.0 / nyq, min(5000.0, nyq * 0.9) / nyq], btype="band", output="sos")
-                        vb = sosfilt(sos, vm[:nm]).astype(np.float32)
-                        ib = sosfilt(sos, im[:nm]).astype(np.float32)
-                        hop = max(1, int(vsr * 0.02))
-                        nf = nm // hop
-                        v_rms = np.sqrt(np.mean(vb[: nf * hop].reshape(nf, hop) ** 2, axis=1) + 1e-12)
-                        i_rms = np.sqrt(np.mean(ib[: nf * hop].reshape(nf, hop) ** 2, axis=1) + 1e-12)
-                        act = v_rms >= max(float(np.percentile(v_rms, 85)) * 0.15, 0.01)
-                        if int(act.sum()) >= 5:
-                            masking_300_5000_db = round(
-                                _db(float(np.median(v_rms[act]))) - _db(float(np.median(i_rms[act]))), 2
-                            )
+                vm, im = _to_mono(vy), _to_mono(iy)
+                if vsr != isr:
+                    import librosa
+
+                    vm = librosa.resample(vm, orig_sr=vsr, target_sr=isr).astype(np.float32)
+                    vsr = isr
+                nm = min(len(vm), len(im))
+                if nm >= vsr:
+                    nyq = vsr * 0.5
+                    sos = butter(2, [300.0 / nyq, min(5000.0, nyq * 0.9) / nyq], btype="band", output="sos")
+                    vb = sosfilt(sos, vm[:nm]).astype(np.float32)
+                    ib = sosfilt(sos, im[:nm]).astype(np.float32)
+                    hop = max(1, int(vsr * 0.02))
+                    nf = nm // hop
+                    v_rms = np.sqrt(np.mean(vb[: nf * hop].reshape(nf, hop) ** 2, axis=1) + 1e-12)
+                    i_rms = np.sqrt(np.mean(ib[: nf * hop].reshape(nf, hop) ** 2, axis=1) + 1e-12)
+                    act = v_rms >= max(float(np.percentile(v_rms, 85)) * 0.15, 0.01)
+                    if int(act.sum()) >= 5:
+                        masking_300_5000_db = round(
+                            _db(float(np.median(v_rms[act]))) - _db(float(np.median(i_rms[act]))), 2
+                        )
             except Exception:
                 pass
 

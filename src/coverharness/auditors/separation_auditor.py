@@ -61,11 +61,101 @@ def inspect_audio_source_quality(wav_path: Path) -> Dict[str, Any]:
     }
 
 
+def detect_solo_backing_spans(
+    vocals_wav: Path,
+    backing_wav: Path,
+    min_duration_sec: float = 1.2,
+    bridge_gap_sec: float = 0.65,
+    backing_rel_ratio: float = 0.22,
+    lead_silence_ratio: float = 0.08,
+    dominance_ratio: float = 5.0,
+) -> List[Dict[str, Any]]:
+    """
+    检测 Karaoke 模型将独唱/说唱/戏腔段落误分入 backing_vocals.wav 的区间：
+    同时满足（1）主唱近乎静音；（2）和声轨能量接近正常主唱电平；（3）和声显著压倒主唱（>=14dB）且持续 >= min_duration_sec。
+    """
+    import numpy as np
+    import soundfile as sf
+
+    if not (vocals_wav.is_file() and backing_wav.is_file()):
+        return []
+    vy, vsr = sf.read(str(vocals_wav), dtype="float32")
+    by, bsr = sf.read(str(backing_wav), dtype="float32")
+    if vsr != bsr or vy.size == 0 or by.size == 0:
+        return []
+
+    vm = _to_mono(vy)
+    bm = _to_mono(by)
+    n = min(len(vm), len(bm))
+    hop = max(1, int(round(vsr * 0.05)))  # 50ms 帧
+    nf = n // hop
+    if nf < 4:
+        return []
+
+    v_rms = np.sqrt(np.mean(vm[: nf * hop].reshape(nf, hop) ** 2, axis=1) + 1e-12)
+    b_rms = np.sqrt(np.mean(bm[: nf * hop].reshape(nf, hop) ** 2, axis=1) + 1e-12)
+
+    lead_active_th = max(float(np.percentile(v_rms, 85)) * 0.20, 0.01)
+    lead_active = v_rms >= lead_active_th
+    if int(lead_active.sum()) < 5:
+        return []
+    lead_ref = float(np.median(v_rms[lead_active]))
+
+    back_loud_th = max(lead_ref * backing_rel_ratio, 0.015)
+    lead_quiet_th = max(lead_ref * lead_silence_ratio, 0.003)
+
+    raw_mask = (b_rms >= back_loud_th) & (v_rms <= lead_quiet_th) & (b_rms >= v_rms * dominance_ratio)
+    if not np.any(raw_mask):
+        return []
+
+    # 桥接短于 bridge_gap_sec 的词间停顿/气口，避免说唱句内被切碎
+    frame_sec = hop / float(vsr)
+    max_gap_frames = max(1, int(round(bridge_gap_sec / frame_sec)))
+    mask = raw_mask.copy()
+    idx = np.where(mask)[0]
+    for k in range(len(idx) - 1):
+        gap = idx[k + 1] - idx[k] - 1
+        if 0 < gap <= max_gap_frames:
+            # 仅当气口期间主唱依然静音时才桥接，避免把真主唱切进来
+            if np.all(v_rms[idx[k] + 1 : idx[k + 1]] <= lead_quiet_th * 1.5):
+                mask[idx[k] + 1 : idx[k + 1]] = True
+
+    min_frames = max(2, int(round(min_duration_sec / frame_sec)))
+    spans: List[Dict[str, Any]] = []
+    start = None
+    for i, flag in enumerate(mask):
+        if flag and start is None:
+            start = i
+        elif not flag and start is not None:
+            if i - start >= min_frames:
+                spans.append(
+                    {
+                        "start_sec": round(start * frame_sec, 2),
+                        "end_sec": round(i * frame_sec, 2),
+                        "duration_sec": round((i - start) * frame_sec, 2),
+                        "backing_rms_db": round(_db(float(np.median(b_rms[start:i]))), 1),
+                        "lead_rms_db": round(_db(float(np.median(v_rms[start:i]))), 1),
+                    }
+                )
+            start = None
+    if start is not None and (nf - start) >= min_frames:
+        spans.append(
+            {
+                "start_sec": round(start * frame_sec, 2),
+                "end_sec": round(nf * frame_sec, 2),
+                "duration_sec": round((nf - start) * frame_sec, 2),
+                "backing_rms_db": round(_db(float(np.median(b_rms[start:nf]))), 1),
+                "lead_rms_db": round(_db(float(np.median(v_rms[start:nf]))), 1),
+            }
+        )
+    return spans
+
+
 @AUDITORS.register("separation_auditor")
 class SeparationAuditor(AuditorPlugin):
-    """检测输入源带宽/削波，以及分轨后伴奏中是否残留原唱中频（Vocal Bleed）"""
+    """检测输入源带宽/削波，以及分轨后伴奏中是否残留原唱中频（Vocal Bleed）与主唱误分入和声轨问题"""
 
-    description = "分轨质检：输入源有效高频带宽与削波预检 + 伴奏轨原唱中频残留相关性评估"
+    description = "分轨质检：输入源有效高频带宽与削波预检 + 伴奏轨原唱中频残留 + 独唱/说唱误分入和声轨检测"
 
     def audit(
         self,
@@ -128,6 +218,17 @@ class SeparationAuditor(AuditorPlugin):
                 f"升调后可能出现原唱幽灵声，建议做二遍 Debleed 或检查分离模型"
             )
 
+        lead_wav = Path(targets.get("lead_vocal_wav", ctx.vocals_wav))
+        backing_wav = Path(targets.get("backing_wav", ctx.backing_vocals_wav))
+        solo_backing_spans = detect_solo_backing_spans(lead_wav, backing_wav)
+        solo_backing_total_sec = round(sum(float(s["duration_sec"]) for s in solo_backing_spans), 2)
+        if solo_backing_spans and solo_backing_total_sec >= 1.0:
+            preview = ", ".join(f"{s['start_sec']:.1f}~{s['end_sec']:.1f}s" for s in solo_backing_spans[:3])
+            warnings.append(
+                f"检测到 {len(solo_backing_spans)} 处疑似独唱/说唱段落被误分入和声轨（总计 {solo_backing_total_sec:.1f}s，如 {preview}），"
+                f"请启用 solo_backing_rescue 或检查 Karaoke 分离结果"
+            )
+
         return {
             "passed": len(warnings) == 0,
             "warnings": warnings,
@@ -135,5 +236,7 @@ class SeparationAuditor(AuditorPlugin):
                 "source_quality": src_q,
                 "bleed_measured": bleed_measured,
                 "inst_vocal_bleed_corr": bleed_corr,
+                "solo_backing_spans": solo_backing_spans,
+                "solo_backing_total_sec": solo_backing_total_sec,
             },
         }

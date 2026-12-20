@@ -386,8 +386,30 @@ class SectionViMatcherNode(DspNodePlugin):
             i0, i1 = min(len(im), int(round(float(sec["start_sec"]) * isr))), min(len(im), int(round(float(sec["end_sec"]) * isr)))
             if ov1 - ov0 < 512 or i1 - i0 < 512:
                 continue
-            orig_vi = _k_weighted_rms_db(ovm[ov0:ov1], ov_sr) - _k_weighted_rms_db(im[i0:i1], isr)
-            curr_vi = _k_weighted_rms_db(vm[s0:s1], sr) - _k_weighted_rms_db(im[i0:i1], isr)
+            # 仅在原唱活跃帧上计算 V/I 比，避免长休止或混响尾拉偏段落响度估计
+            ov_seg = ovm[ov0:ov1]
+            v_seg = vm[s0:s1]
+            i_seg = im[i0:i1]
+            hop_ov = max(1, int(ov_sr * 0.02))
+            nf_ov = len(ov_seg) // hop_ov
+            used_active = False
+            if nf_ov >= 5:
+                ov_f = ov_seg[: nf_ov * hop_ov].reshape(nf_ov, hop_ov)
+                ov_rms = np.sqrt(np.mean(ov_f ** 2, axis=1) + 1e-12)
+                act = ov_rms >= max(float(np.percentile(ov_rms, 85)) * 0.15, 0.008)
+                if int(act.sum()) >= 5:
+                    hop_v = max(1, len(v_seg) // nf_ov)
+                    hop_i = max(1, len(i_seg) // nf_ov)
+                    if nf_ov * hop_v <= len(v_seg) and nf_ov * hop_i <= len(i_seg):
+                        ov_act = ov_f[act].ravel()
+                        v_act = v_seg[: nf_ov * hop_v].reshape(nf_ov, hop_v)[act].ravel()
+                        i_act = i_seg[: nf_ov * hop_i].reshape(nf_ov, hop_i)[act].ravel()
+                        orig_vi = _k_weighted_rms_db(ov_act, ov_sr) - _k_weighted_rms_db(i_act, isr)
+                        curr_vi = _k_weighted_rms_db(v_act, sr) - _k_weighted_rms_db(i_act, isr)
+                        used_active = True
+            if not used_active:
+                orig_vi = _k_weighted_rms_db(ov_seg, ov_sr) - _k_weighted_rms_db(i_seg, isr)
+                curr_vi = _k_weighted_rms_db(v_seg, sr) - _k_weighted_rms_db(i_seg, isr)
             delta = float(np.clip((orig_vi + brightness_offset_db) - curr_vi, -max_adj_db, max_adj_db))
             gain_db_curve[s0:s1] = delta
 
@@ -474,8 +496,11 @@ class SpectralPocketMixNode(DspNodePlugin):
             v_e = np.sqrt(np.mean(S_voc[bm] ** 2, axis=0) + 1e-12)
             m_e = np.sqrt(np.mean(np.abs(Z_mid[bm]) ** 2, axis=0) + 1e-12)
             v_th = max(float(np.percentile(v_e, 85)) * 0.15, 1e-4)
-            # 仅当人声与伴奏在该频带同时活跃时计算温和让位比例
-            conflict = np.clip((v_e - v_th) / (v_e + m_e + 1e-6), 0.0, 1.0)
+            m_th = max(float(np.percentile(m_e, 85)) * 0.10, 1e-4)
+            # 仅当人声与伴奏 Mid 在该频带同时活跃时计算温和让位比例（伴奏越强且人声越活跃，让位越充分）
+            v_act = np.clip((v_e - v_th) / (v_th * 3.0 + 1e-6), 0.0, 1.0)
+            m_comp = np.clip(m_e / (v_e * 0.5 + m_th + 1e-6), 0.0, 1.0)
+            conflict = v_act * m_comp
             env = np.zeros(nf, dtype=np.float32)
             cur = 0.0
             for t_i in range(nf):
@@ -486,11 +511,17 @@ class SpectralPocketMixNode(DspNodePlugin):
             band_gain = (10.0 ** (-max_duck_db * env / 20.0)).astype(np.float32)
             gain_mat[bm, :] = band_gain[None, :]
 
+        # 沿频率轴做温和的高斯平滑，消除相邻 Bark 频带间的硬边界阶跃与 STFT 振铃
+        from scipy.ndimage import gaussian_filter1d
+
+        gain_mat = gaussian_filter1d(gain_mat, sigma=1.5, axis=0).astype(np.float32)
         mid_carved = librosa.istft(Z_mid * gain_mat, hop_length=hop, length=n).astype(np.float32)
         inst_out = np.stack([mid_carved + inst_side, mid_carved - inst_side], axis=1)
         mixed = vy + inst_out
 
         if harmony_wav is not None and Path(harmony_wav).is_file() and Path(harmony_wav).stat().st_size > 10000:
+            from scipy.signal import butter, sosfiltfilt
+
             hy, hsr = sf.read(str(harmony_wav), dtype="float32")
             if hy.ndim == 1:
                 hy = np.stack([hy, hy], axis=1)
@@ -501,7 +532,15 @@ class SpectralPocketMixNode(DspNodePlugin):
                 ).astype(np.float32)
             if len(hy) < n:
                 hy = np.vstack([hy, np.zeros((n - len(hy), 2), dtype=np.float32)])
-            mixed = mixed + hy[:n] * h_gain
+            hy_seg = hy[:n]
+            # 和声轨施加 150Hz 高通与轻度 M/S 立体声展宽，避免与中置主唱低中频打架
+            if len(hy_seg) > 64 and sr > 400:
+                sos_hp = butter(2, 150.0 / (sr * 0.5), btype="high", output="sos")
+                hy_seg = sosfiltfilt(sos_hp, hy_seg, axis=0).astype(np.float32)
+            h_mid = 0.5 * (hy_seg[:, 0] + hy_seg[:, 1]) * 0.85
+            h_side = 0.5 * (hy_seg[:, 0] - hy_seg[:, 1]) * 1.25
+            hy_wide = np.stack([h_mid + h_side, h_mid - h_side], axis=1)
+            mixed = mixed + hy_wide * h_gain
 
         sf.write(str(raw_mix_wav), mixed.astype(np.float32), sr, subtype="FLOAT")
         print(
