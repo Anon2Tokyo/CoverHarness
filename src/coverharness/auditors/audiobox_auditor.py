@@ -45,12 +45,22 @@ class AudioboxMixAuditor(AuditorPlugin):
                 orig_scores = dict(predict_fn(orig_path))
         else:
             try:
+                import soundfile as sf
+                import torch
                 from audiobox_aesthetics.infer import initialize_predictor  # type: ignore
 
+                def _load_item(p: Path) -> Dict[str, Any]:
+                    # 直接用 soundfile 载入张量，彻底绕过 torchaudio 2.11+ 对 torchcodec 的强依赖
+                    try:
+                        y, sr = sf.read(str(p), dtype="float32", always_2d=True)
+                        return {"path": torch.from_numpy(y.T.copy()), "sample_rate": int(sr)}
+                    except Exception:
+                        return {"path": str(p)}
+
                 predictor = initialize_predictor()
-                batch = [{"path": str(mix_path)}]
+                batch = [_load_item(mix_path)]
                 if orig_path.is_file():
-                    batch.append({"path": str(orig_path)})
+                    batch.append(_load_item(orig_path))
                 preds = predictor.forward(batch)
                 if preds:
                     mix_scores = {k: round(float(v), 3) for k, v in preds[0].items()}

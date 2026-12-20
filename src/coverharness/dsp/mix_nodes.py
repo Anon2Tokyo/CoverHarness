@@ -80,7 +80,7 @@ def _separate_drums_stem(ctx: JobContext, inst_wav: Path, drums_model: str = "ht
         model_file_dir=str(SEPARATOR_MODEL_DIR),
         output_format="WAV",
         output_single_stem="Drums",
-        normalization_threshold=10.0,
+        normalization_threshold=1.0,
         use_soundfile=True,
         use_autocast=True,
     )
