@@ -171,3 +171,157 @@ def resolve_seedvc_finetune(
             return ckpt.resolve(), (cfg.resolve() if cfg and cfg.is_file() else None)
 
     return None, None
+
+
+def profile_character_audio(
+    character: str,
+    char_dir: Optional[Path] = None,
+    save: bool = True,
+) -> Dict[str, Any]:
+    """
+    自动扫描角色目录下的参考音频，量化角色真实声学档案并写入 metadata.json["acoustic_profile"]：
+      - 各参考音频的音域 (P10/P50/P90)、响度、频谱倾斜、H1-H2、HNR、共振峰质心、齿音主峰与发声强度标签
+      - 聚合角色声道明亮度、齿音峰、HNR 基线与实测音域（非破坏性写入，不覆盖用户手调 vocal_range）
+    """
+    import librosa
+    import numpy as np
+    import soundfile as sf
+
+    from .analyzers.features import analyze_sibilance_and_breath, analyze_vocal_effort
+    from .f0 import extract_f0_contour
+
+    cdir = Path(char_dir).expanduser().resolve() if char_dir is not None else (MODELS_DIR / character).resolve()
+    if not cdir.is_dir():
+        raise FileNotFoundError(f"角色目录不存在: {cdir}")
+
+    meta_path = cdir / "metadata.json"
+    raw_meta: Dict[str, Any] = {}
+    if meta_path.is_file():
+        raw_meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    meta = normalize_character_profile(raw_meta, character=character)
+
+    # 收集待扫描参考音频 {ref_key: Path}
+    ref_files: Dict[str, Path] = {}
+    refs_cfg = meta.get("refs")
+    if isinstance(refs_cfg, dict):
+        for rk, rel in refs_cfg.items():
+            if not rel:
+                continue
+            cand = Path(rel)
+            if not cand.is_absolute():
+                cand = cdir / cand
+            if cand.is_file():
+                ref_files[str(rk)] = cand.resolve()
+
+    if not ref_files:
+        for stem in ("ref_10s", "ref"):
+            for ext in (".wav", ".flac", ".mp3", ".m4a"):
+                cand = cdir / f"{stem}{ext}"
+                if cand.is_file():
+                    ref_files["default"] = cand.resolve()
+                    break
+            if ref_files:
+                break
+
+    if not ref_files:
+        for p in sorted(cdir.glob("*.wav"))[:8]:
+            ref_files[p.stem] = p.resolve()
+
+    if not ref_files:
+        raise FileNotFoundError(f"角色 '{character}' 目录 {cdir} 下未找到可供声学建档的参考音频")
+
+    refs_profile: Dict[str, Any] = {}
+    pooled_f0: List[Any] = []
+    cent_list: List[float] = []
+    tilt_list: List[float] = []
+    sib_list: List[float] = []
+    hnr_list: List[float] = []
+    h1h2_list: List[float] = []
+    f0_backend = "yin_octave_guarded"
+    frame_sec = 512.0 / 22050.0
+
+    for rk, path in ref_files.items():
+        y, sr = sf.read(str(path), dtype="float32")
+        if y.size == 0:
+            continue
+        ym = y.mean(axis=1).astype(np.float32) if y.ndim > 1 else y.astype(np.float32)
+        dur = len(ym) / float(sr)
+
+        y_22k = librosa.resample(ym, orig_sr=sr, target_sr=22050) if sr != 22050 else ym
+        rms_22k = librosa.feature.rms(y=y_22k, frame_length=2048, hop_length=512)[0]
+        f0, _conf, f0_backend = extract_f0_contour(ym, sr=sr, fmin=70.0, fmax=1150.0, hop_length=512, target_sr=22050)
+        m = min(len(rms_22k), len(f0))
+        rms_22k, f0 = rms_22k[:m], f0[:m]
+        rms_th = max(float(np.percentile(rms_22k, 90)) * 0.12, 0.008) if m else 0.01
+        voiced = (rms_22k >= rms_th) & np.isfinite(f0) & (f0 >= 75.0) & (f0 <= 1100.0)
+
+        vf0 = f0[voiced]
+        if len(vf0) >= 5:
+            pooled_f0.append(vf0)
+            f0_p10 = round(float(np.percentile(vf0, 10)), 1)
+            f0_p50 = round(float(np.percentile(vf0, 50)), 1)
+            f0_p90 = round(float(np.percentile(vf0, 90)), 1)
+        else:
+            f0_p10 = f0_p50 = f0_p90 = 0.0
+
+        effort = analyze_vocal_effort(ym, sr, f0_hz=f0, voiced_mask=voiced, frame_sec=frame_sec)
+        sib = analyze_sibilance_and_breath(ym, sr, voiced_mask=voiced)
+
+        entry: Dict[str, Any] = {
+            "file": path.name,
+            "duration_sec": round(dur, 2),
+            "f0_p10_hz": f0_p10,
+            "f0_p50_hz": f0_p50,
+            "f0_p90_hz": f0_p90,
+            "effort": effort,
+            "sibilance_peak_hz": sib.get("sibilance_peak_hz") if sib.get("measured") else None,
+            "sibilance_crest_db": sib.get("sibilance_crest_db") if sib.get("measured") else None,
+        }
+        refs_profile[rk] = entry
+
+        if effort.get("measured"):
+            cent_list.append(float(effort["formant_centroid_hz"]))
+            tilt_list.append(float(effort["spectral_tilt_db_per_oct"]))
+            if effort.get("hnr_db") is not None:
+                hnr_list.append(float(effort["hnr_db"]))
+            if effort.get("h1_h2_db") is not None:
+                h1h2_list.append(float(effort["h1_h2_db"]))
+        if sib.get("measured") and sib.get("sibilance_peak_hz"):
+            sib_list.append(float(sib["sibilance_peak_hz"]))
+
+    measured_range: Dict[str, float] = {}
+    if pooled_f0:
+        all_f0 = np.concatenate(pooled_f0)
+        mp10 = float(np.percentile(all_f0, 10))
+        mp50 = float(np.percentile(all_f0, 50))
+        mp90 = float(np.percentile(all_f0, 90))
+        measured_range = {
+            "comfortable_min_hz": round(mp10 * 0.92, 1),
+            "target_p50_hz": round(mp50, 1),
+            "target_p90_hz": round(mp90, 1),
+            "ceiling_hz": round(mp90 * 1.24, 1),
+        }
+
+    acoustic_profile: Dict[str, Any] = {
+        "measured": True,
+        "f0_backend": f0_backend,
+        "profiled_refs_count": len(refs_profile),
+        "formant_centroid_hz": round(float(np.median(cent_list)), 1) if cent_list else None,
+        "spectral_tilt_db_per_oct": round(float(np.median(tilt_list)), 2) if tilt_list else None,
+        "sibilance_peak_hz": round(float(np.median(sib_list)), 1) if sib_list else None,
+        "hnr_db": round(float(np.median(hnr_list)), 2) if hnr_list else None,
+        "h1_h2_db": round(float(np.median(h1h2_list)), 2) if h1h2_list else None,
+        "measured_vocal_range": measured_range,
+        "refs_profile": refs_profile,
+    }
+
+    meta["acoustic_profile"] = acoustic_profile
+    if (not isinstance(meta.get("vocal_range"), dict) or not meta["vocal_range"]) and measured_range:
+        meta["vocal_range"] = measured_range
+
+    if save:
+        to_save = {k: v for k, v in meta.items() if k != "_char_dir"}
+        meta_path.write_text(json.dumps(to_save, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    return acoustic_profile
+

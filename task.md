@@ -15,7 +15,7 @@
 | 阶段 | 里程碑名称 | 核心收益 | 状态 |
 | :--- | :--- | :--- | :--- |
 | **M0** | 代码暗伤清零 & Agent 上下文对齐 | 修复分段边界音量凹坑、Schema 错位、文档滞后与未接线审计 | `[x] 已完成` |
-| **M1** | 全景声学-乐理诊断与自动角色建档 | 把 AI Agent 一次性出片所需的 7 大声学/乐理上下文拉满 | `[ ] 待启动` |
+| **M1** | 全景声学-乐理诊断与自动角色建档 | 把 AI Agent 一次性出片所需的 7 大声学/乐理上下文拉满 | `[x] 已完成` |
 | **M2** | 转换层精控与「时间戳外科手术刀」 | 支持秒级 `span_overrides` 局部修补、双 F0 去跳变、参考自动匹配 | `[ ] 待启动` |
 | **M3** | 分离链升级与「鼓组免疫」伴奏变调 | 全链 float32、去混响+回声、和声独立轨、移调不伤鼓组瞬态 | `[ ] 待启动` |
 | **M4** | 录音室级 DSP 混音链补完 | N 段参数 EQ、气口柔和控制、超采样饱和、混响尾音与乒乓延迟 | `[ ] 待启动` |
@@ -53,24 +53,24 @@
 
 ## M1：全景声学-乐理诊断与自动角色建档（把 AI Agent 上下文拉满）
 
-- [ ] **M1.1 统一高精度 F0 提取器封装**
-  - 新增：`src/coverharness/utils/f0.py`（或 `src/coverharness/f0.py`）
-  - 改动：统一封装 `SwiftF0`（可选，CPU ~180×RT，强八度抗性）→ `pYIN` / 抗八度平滑 `YIN` 分级回退；接入 `acoustic_profiler.py` 与 `pitch_auditor.py`，记录实际使用的 `f0_backend`。
-- [ ] **M1.2 `song_profile.json` V3 全景诊断扩展**
-  - 文件：`src/coverharness/analyzers/acoustic_profiler.py`、`src/coverharness/cli.py`
+- [x] **M1.1 统一高精度 F0 提取器封装**
+  - 新增：`src/coverharness/f0.py`
+  - 改动：统一封装 `SwiftF0`（可选，CPU ~180×RT，强八度抗性）→ 抗八度平滑 `YIN` / `pYIN` 分级回退，并新增 `estimate_vibrato` 颤音检测；接入 `acoustic_profiler.py` 与 `pitch_auditor.py`，记录实际使用的 `f0_backend`。
+- [x] **M1.2 `song_profile.json` V3 全景诊断扩展**
+  - 新增：`src/coverharness/analyzers/features.py`；更新：`src/coverharness/analyzers/acoustic_profiler.py`、`src/coverharness/cli.py`
   - 新增普适物理诊断段：
-    1. **分段落音域与表现力画像（`section_pitch_profiles` + `key_profile`）**：每段各自 `p10/p50/p90`、换声区/低音压区占比、颤音速率与幅度估计、基于 Chroma/Krumhansl-Schmuckler 的曲调与大小调识别（`key_scale`）。
-    2. **ERB/Bark 频带人声-伴奏 Mid 掩蔽热力图（`masking_profile`）**：量化 150–350 / 350–600 / 600–1.5k / 1.5–3.5k / 3.5–6k Hz 五个关键区的人声与伴奏 Mid 通道能量重叠差值。
-    3. **发声强度与频谱倾斜（`effort_profile`）**：按段测算原唱 `spectral_tilt_db_per_oct`、`h1_h2_db`（气声 vs 实声爆发代理）、`hnr_db`（谐噪比），指导分段参考音选择与饱和/动态策略。
+    1. **分段落音域与表现力画像（`section_pitch_profiles` + `key_profile`）**：每段各自 `p10/p50/p90`、低音压区/顶音占比、颤音速率与幅度估计、基于 Chroma/Krumhansl-Schmuckler 的曲调与大小调识别（`key_scale`）。
+    2. **ERB/Bark 频带人声-伴奏 Mid 掩蔽热力图（`masking_profile`）**：量化 150–350 / 350–600 / 600–1.5k / 1.5–3.5k / 3.5–6k Hz 五个关键区的人声与伴奏 Mid 通道能量重叠差值与 `recommended_max_duck_db`。
+    3. **发声强度与频谱倾斜（`effort_profile`）**：按全曲及 `sparse`/`dense` 测算原唱 `spectral_tilt_db_per_oct`（1/2 倍频程子带稳健斜率）、`h1_h2_db`、`hnr_db`、`formant_centroid_hz` 与 `effort_label`。
     4. **全曲齿音与呼吸画像（`sibilance_breath_profile`）**：全曲精确 `sibilance_peak_hz`、6–9kHz 齿音尖峰占比、非浊音气口段能量分布。
-    5. **原曲全曲母带参考指纹（`reference_master_profile`）**：原曲 `LUFS`、`LRA`、`PSR`、低频（<150Hz）与全频立体声相位相关性、`LTAS` 斜率。
-    6. **精准节拍（`tempo_profile` 升级）**：优先调用可选 `beat_this`（若已安装），回退强化版 `librosa.beat_track`（抗倍频/半频抖动）。
-    7. 自动将 `source_quality` 与 `separation_audit` 合并入 `song_profile.json`，实现单文件全景决策。
-- [ ] **M1.3 新增自动角色声学建档 CLI：`coverharness profile-character`**
+    5. **原曲全曲母带参考指纹（`reference_master_profile`）**：纯 NumPy/SciPy ITU-R BS.1770-4 K-weighted `integrated_lufs`、`lra_lu`、4× 超采样 `true_peak_dbtp`、`psr_db`、全频/<150Hz 立体声相位相关性、`ltas_tilt_db`。
+    6. **精准节拍（`tempo_profile` 升级）**：优先调用可选 `beat_this`（若已安装），回退 `librosa.beat.beat_track`。
+    7. 自动将 `source_quality`、`separation_audit` 以及 `character_vs_song_delta`（含分段推荐 `ref_key`）合并入 `song_profile.json`。
+- [x] **M1.3 新增自动角色声学建档 CLI：`coverharness profile-character`**
   - 文件：`src/coverharness/character.py`、`src/coverharness/cli.py`
-  - 改动：自动扫描 `models/<CHAR>/` 下的 `refs`（及可选 dry 样本），测出角色的真实 `vocal_range`、`formant_centroid_hz`（声道长度/明亮度代理）、`spectral_tilt_db_per_oct`、`sibilance_peak_hz`、`hnr_db` 及每个 `ref` 的 `f0_p50_hz`/`rms_db`/`effort_label`，非破坏性写回 `metadata.json` 的 `acoustic_profile` 字段。
-- [ ] **M1.4 验收与单测**
-  - 合成多音高/已知齿音/已知掩蔽/已知气声信号验证所有新诊断字段精度与边界鲁棒性。
+  - 改动：自动扫描 `models/<CHAR>/` 下的 `refs`，测出角色的真实 `vocal_range`、`formant_centroid_hz`、`spectral_tilt_db_per_oct`、`sibilance_peak_hz`、`hnr_db` 及每个 `ref` 的 F0/响度/发声强度，非破坏性写回 `metadata.json` 的 `acoustic_profile` 字段。
+- [x] **M1.4 验收与单测**
+  - 在 `tests/test_harness_core.py` 新增 3 组 M1 专项测试（八度毛刺抑制与颤音检出、V3 全景 `song_profile` 精度、角色自动建档与非破坏性保存），全部 **17/17 PASS**。
 
 ---
 

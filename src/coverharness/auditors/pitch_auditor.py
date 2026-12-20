@@ -8,27 +8,30 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from ..analyzers.acoustic_profiler import _to_mono
+from ..f0 import extract_f0_contour
 from ..interfaces import AuditorPlugin, JobContext
 from ..registry import AUDITORS
 
 
 def _extract_clean_f0(y_22k, sr: int = 22050, fmin: float = 70.0, fmax: float = 1150.0):
-    """提取基频轨迹并对单帧八度毛刺做 3 帧中值平滑，同时返回频谱平坦度与过零率用于过滤清音/气声。"""
+    """通过统一高精度 F0 层提取基频轨迹，同时返回 RMS、频谱平坦度与过零率用于过滤清音/气声。"""
     import librosa
     import numpy as np
-    from scipy.ndimage import median_filter
 
-    f0 = librosa.yin(y_22k, fmin=fmin, fmax=fmax, sr=sr, frame_length=2048, hop_length=512)
+    f0_smooth, _conf, backend = extract_f0_contour(
+        y_22k, sr=sr, fmin=fmin, fmax=fmax, hop_length=512, target_sr=22050
+    )
     rms = librosa.feature.rms(y=y_22k, frame_length=2048, hop_length=512)[0]
     flat = librosa.feature.spectral_flatness(y=y_22k, n_fft=2048, hop_length=512)[0]
     zcr = librosa.feature.zero_crossing_rate(y=y_22k, frame_length=2048, hop_length=512)[0]
-    n = min(len(f0), len(rms), len(flat), len(zcr))
-    f0 = f0[:n].astype(np.float32)
-    rms = rms[:n].astype(np.float32)
-    flat = flat[:n].astype(np.float32)
-    zcr = zcr[:n].astype(np.float32)
-    f0_smooth = median_filter(f0, size=3)
-    return f0_smooth, rms, flat, zcr
+    n = min(len(f0_smooth), len(rms), len(flat), len(zcr))
+    return (
+        f0_smooth[:n].astype(np.float32),
+        rms[:n].astype(np.float32),
+        flat[:n].astype(np.float32),
+        zcr[:n].astype(np.float32),
+        backend,
+    )
 
 
 @AUDITORS.register("pitch_f0_auditor")
@@ -65,8 +68,8 @@ class PitchF0Auditor(AuditorPlugin):
         if n < 4096:
             return {"passed": True, "warnings": [], "metrics": {"skipped": "音频过短无法评估 F0"}}
 
-        src_f0, src_rms, src_flat, src_zcr = _extract_clean_f0(src_m, sr=22050)
-        conv_f0, conv_rms, conv_flat, conv_zcr = _extract_clean_f0(conv_m, sr=22050)
+        src_f0, src_rms, src_flat, src_zcr, f0_backend = _extract_clean_f0(src_m, sr=22050)
+        conv_f0, conv_rms, conv_flat, conv_zcr, _ = _extract_clean_f0(conv_m, sr=22050)
         nf = min(len(src_f0), len(conv_f0))
         src_f0, src_rms, src_flat, src_zcr = src_f0[:nf], src_rms[:nf], src_flat[:nf], src_zcr[:nf]
         conv_f0, conv_rms, conv_flat, conv_zcr = conv_f0[:nf], conv_rms[:nf], conv_flat[:nf], conv_zcr[:nf]
@@ -158,6 +161,7 @@ class PitchF0Auditor(AuditorPlugin):
             "passed": len(warnings) == 0,
             "warnings": warnings,
             "metrics": {
+                "f0_backend": f0_backend,
                 "target_pitch_semitones": pitch_semi,
                 "pitch_rmse_cents": rmse_cents,
                 "median_abs_cents": median_abs_cents,

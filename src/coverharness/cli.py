@@ -19,7 +19,7 @@ import argparse
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from .character import list_characters, load_character_profile
+from .character import list_characters, load_character_profile, profile_character_audio
 from .env import OUTPUT_DIR, WORKSPACE_DIR, log_banner, resolve_ffmpeg, sanitize_filename
 from .interfaces import JobContext
 from .recipe import (
@@ -109,10 +109,27 @@ def cmd_analyze(args: argparse.Namespace) -> None:
     char_profile = load_character_profile(args.character) if args.character else None
 
     plugin_names = [p.strip() for p in args.analyzers.split(",") if p.strip()]
+    # 合并分轨质检与音源质量体检，让 AI Agent 读取 song_profile.json 一份文件即可总览全局
+    sep_audit = ctx.metadata.get("separation_audit")
+    sep_audit_file = ctx.job_dir / "separation_audit.json"
+    if sep_audit is None and sep_audit_file.is_file():
+        try:
+            sep_audit = json.loads(sep_audit_file.read_text(encoding="utf-8"))
+        except Exception:
+            sep_audit = None
+
     merged: Dict[str, Any] = {
         "job_dir": str(ctx.job_dir),
         "song_title": ctx.song_title,
         "character": args.character,
+        "source_quality": ctx.metadata.get("source_quality") or (
+            sep_audit.get("metrics", {}).get("source_quality") if isinstance(sep_audit, dict) else None
+        ),
+        "separation_audit": (
+            {"passed": sep_audit.get("passed"), "warnings": sep_audit.get("warnings"), "metrics": sep_audit.get("metrics")}
+            if isinstance(sep_audit, dict)
+            else None
+        ),
         "character_profile": (
             {
                 "display_name": char_profile.get("display_name"),
@@ -120,6 +137,7 @@ def cmd_analyze(args: argparse.Namespace) -> None:
                 "acoustic_traits": char_profile.get("acoustic_traits"),
                 "refs": char_profile.get("refs"),
                 "available_engines": char_profile.get("available_engines"),
+                "acoustic_profile": char_profile.get("acoustic_profile"),
             }
             if char_profile
             else None
@@ -129,6 +147,46 @@ def cmd_analyze(args: argparse.Namespace) -> None:
         analyzer = ANALYZERS.create(pname)
         res = analyzer.analyze(ctx, character_profile=char_profile)
         merged.update(res)
+
+    # 若角色已完成声学建档，自动计算角色 vs 原唱声学差异并给出各段落推荐 ref_key 提示
+    char_ap = (char_profile or {}).get("acoustic_profile")
+    if isinstance(char_ap, dict) and char_ap.get("measured"):
+        song_eff = (merged.get("effort_profile") or {}).get("overall") or {}
+        delta_info: Dict[str, Any] = {}
+        if char_ap.get("formant_centroid_hz") and song_eff.get("formant_centroid_hz"):
+            delta_info["formant_centroid_delta_hz"] = round(
+                float(char_ap["formant_centroid_hz"]) - float(song_eff["formant_centroid_hz"]), 1
+            )
+        if char_ap.get("spectral_tilt_db_per_oct") is not None and song_eff.get("spectral_tilt_db_per_oct") is not None:
+            delta_info["spectral_tilt_delta_db_per_oct"] = round(
+                float(char_ap["spectral_tilt_db_per_oct"]) - float(song_eff["spectral_tilt_db_per_oct"]), 2
+            )
+        refs_prof = char_ap.get("refs_profile") or {}
+        by_sec_eff = (merged.get("effort_profile") or {}).get("by_section") or {}
+        if isinstance(refs_prof, dict) and refs_prof and by_sec_eff:
+            rec_refs: Dict[str, str] = {}
+            for stype, seff in by_sec_eff.items():
+                if not isinstance(seff, dict) or not seff.get("measured"):
+                    continue
+                s_tilt = float(seff.get("spectral_tilt_db_per_oct", -9.0))
+                best_k = None
+                best_dist = float("inf")
+                for rk, rp in refs_prof.items():
+                    re = rp.get("effort") or {}
+                    if not re.get("measured"):
+                        continue
+                    dist = abs(float(re.get("spectral_tilt_db_per_oct", -9.0)) - s_tilt)
+                    if re.get("effort_label") == seff.get("effort_label"):
+                        dist -= 1.5
+                    if dist < best_dist:
+                        best_dist = dist
+                        best_k = rk
+                if best_k:
+                    rec_refs[stype] = best_k
+            if rec_refs:
+                delta_info["recommended_ref_by_section"] = rec_refs
+        if delta_info:
+            merged["character_vs_song_delta"] = delta_info
 
     ctx.song_profile_path.write_text(json.dumps(merged, ensure_ascii=False, indent=2), encoding="utf-8")
     _save_job_meta(ctx)
@@ -142,6 +200,13 @@ def cmd_init_recipe(args: argparse.Namespace) -> None:
     out = Path(args.out) if args.out else (Path(args.job_dir) / "recipe.json")
     save_recipe(tpl, out)
     print(f"[✓] Recipe 模板已生成: {out}")
+
+
+def cmd_profile_character(args: argparse.Namespace) -> None:
+    char_dir = Path(args.char_dir) if args.char_dir else None
+    ap = profile_character_audio(character=args.character, char_dir=char_dir, save=not args.dry_run)
+    log_banner(f"角色声学建档完成: {args.character} ({'dry-run' if args.dry_run else '已写入 metadata.json'})")
+    print(json.dumps(ap, ensure_ascii=False, indent=2))
 
 
 def _run_vocal_audits(
@@ -614,10 +679,16 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_tpl = sub.add_parser("init-recipe", help="生成一份结构化 recipe.json 模板")
     p_tpl.add_argument("--character", required=True, help="目标角色名")
-    p_tpl.add_argument("--engine", default="rvc_v2", help="转换引擎插件名 (rvc_v2 / seed_vc)")
+    p_tpl.add_argument("--engine", default="rvc_v2", help="转换引擎插件名 (rvc_v2 / seed_vc / hybrid_router)")
     p_tpl.add_argument("--job-dir", default=".", help="输出目录")
     p_tpl.add_argument("--out", default=None, help="指定输出路径")
     p_tpl.set_defaults(func=cmd_init_recipe)
+
+    p_pc = sub.add_parser("profile-character", help="自动扫描角色参考干声生成声学画像并写入 metadata.json")
+    p_pc.add_argument("--character", required=True, help="目标角色名")
+    p_pc.add_argument("--char-dir", default=None, help="可选自定义角色目录（默认 models/<character>/）")
+    p_pc.add_argument("--dry-run", action="store_true", help="仅打印建档结果，不写回 metadata.json")
+    p_pc.set_defaults(func=cmd_profile_character)
 
     p_conv = sub.add_parser("convert", help="Stage 2: 按 recipe.json 执行音色转换 + 干声质检")
     p_conv.add_argument("--job-dir", required=True, help="工作目录")

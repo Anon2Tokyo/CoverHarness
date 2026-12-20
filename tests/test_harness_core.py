@@ -701,5 +701,155 @@ def test_m0_cli_audit_subcommand_and_exports(tmp_path: Path):
     assert (tmp_path / "separation_audit.json").is_file()
 
 
+def test_m1_f0_octave_glitch_suppression_and_vibrato():
+    from coverharness.f0 import _suppress_isolated_octave_glitches, estimate_vibrato, extract_f0_contour
+
+    # 1. 孤立八度毛刺抑制
+    raw = np.full(30, 300.0, dtype=np.float32)
+    raw[10] = 600.0  # +12 半音单帧毛刺
+    raw[20] = 150.0  # -12 半音单帧毛刺
+    cleaned = _suppress_isolated_octave_glitches(raw, np.ones(30, dtype=bool))
+    assert float(np.max(np.abs(cleaned - 300.0))) < 1.0, f"孤立八度毛刺应被中值抑制，实测 {cleaned[[10, 20]]}"
+
+    # 2. 合成 5.8 Hz / ±45 cents 歌唱颤音并验证检出
+    sr = 22050
+    dur = 2.0
+    t = np.linspace(0.0, dur, int(sr * dur), endpoint=False, dtype=np.float64)
+    f_inst = 440.0 * (2.0 ** ((45.0 / 1200.0) * np.sin(2.0 * np.pi * 5.8 * t)))
+    phase = 2.0 * np.pi * np.cumsum(f_inst) / sr
+    y = (0.25 * np.sin(phase) + 0.08 * np.sin(2.0 * phase)).astype(np.float32)
+
+    f0, conf, backend = extract_f0_contour(y, sr=sr, hop_length=512, target_sr=22050)
+    assert backend in ("swift_f0", "yin_octave_guarded")
+    voiced = conf > 0.5
+    assert 430.0 <= float(np.median(f0[voiced])) <= 450.0
+    vib = estimate_vibrato(f0, voiced, 512.0 / 22050.0)
+    assert vib["measured"] is True
+    assert 5.0 <= vib["vibrato_rate_hz"] <= 6.6, f"颤音速率应接近 5.8Hz，实测 {vib}"
+    assert 25.0 <= vib["vibrato_extent_cents"] <= 70.0, f"颤音半幅应接近 45c，实测 {vib}"
+
+
+def test_m1_panoptic_song_profile_v3(tmp_path: Path):
+    sr = 44100
+    dur = 12.0
+    n = int(sr * dur)
+    t = np.linspace(0.0, dur, n, endpoint=False, dtype=np.float32)
+    rng = np.random.default_rng(123)
+
+    # 合成 C 大调伴奏（低频单声道 100Hz 贝斯 + C/E/G 和弦 + 中置 2200Hz 掩蔽吉他冲突）
+    bass = 0.16 * np.sin(2.0 * np.pi * 130.81 * t)  # C3
+    chord = (
+        0.10 * np.sin(2.0 * np.pi * 261.63 * t)  # C4
+        + 0.10 * np.sin(2.0 * np.pi * 329.63 * t)  # E4
+        + 0.10 * np.sin(2.0 * np.pi * 392.00 * t)  # G4
+    )
+    clash_mid = 0.22 * np.sin(2.0 * np.pi * 2093.0 * t)  # C7 落在 1500-3500Hz 掩蔽区且保持 C 大调和声
+    inst_l = (bass + chord + clash_mid).astype(np.float32)
+    inst_r = (bass + chord + clash_mid).astype(np.float32)
+    inst_st = np.stack([inst_l, inst_r], axis=1)
+
+    # 合成人声：330Hz 基音+谐波 + 7600Hz 齿音突发 + 句前非浊音气口
+    voc = np.zeros(n, dtype=np.float32)
+    # 0.5~1.0s 气口（高频气流噪声）
+    b0, b1 = int(0.5 * sr), int(1.0 * sr)
+    from scipy.signal import butter, sosfilt
+    hp_br = butter(2, 3000.0 / (0.5 * sr), btype="high", output="sos")
+    voc[b0:b1] = 0.025 * sosfilt(hp_br, rng.standard_normal(b1 - b0)).astype(np.float32)
+    # 1.2~11.0s 歌唱 + 若干 7600Hz 齿音
+    s0, s1 = int(1.2 * sr), int(11.0 * sr)
+    tv = t[s0:s1]
+    voc[s0:s1] = (
+        0.18 * np.sin(2.0 * np.pi * 330.0 * tv)
+        + 0.09 * np.sin(2.0 * np.pi * 660.0 * tv)
+        + 0.05 * np.sin(2.0 * np.pi * 990.0 * tv)
+    ).astype(np.float32)
+    for sb in (3.0, 6.0, 9.0):
+        k0, k1 = int(sb * sr), int((sb + 0.25) * sr)
+        voc[k0:k1] += 0.11 * np.sin(2.0 * np.pi * 7600.0 * t[k0:k1]).astype(np.float32)
+
+    mix_ref = np.clip(inst_st + np.stack([voc, voc], axis=1), -0.95, 0.95).astype(np.float32)
+    sf.write(str(tmp_path / "clean_vocals.wav"), voc, sr, subtype="FLOAT")
+    sf.write(str(tmp_path / "instrumental_base.wav"), inst_st, sr, subtype="FLOAT")
+    sf.write(str(tmp_path / "01_input.wav"), mix_ref, sr, subtype="FLOAT")
+
+    ctx = JobContext(job_dir=tmp_path, ffmpeg_bin="ffmpeg", ffprobe_bin="ffprobe")
+    rep = ANALYZERS.create("acoustic_profiler").analyze(ctx)
+
+    assert rep["key_profile"]["measured"] is True
+    assert rep["key_profile"]["key"] == "C major", f"应识别为 C major，实测 {rep['key_profile']}"
+    assert len(rep["section_pitch_profiles"]) >= 1
+    assert rep["masking_profile"]["measured"] is True
+    assert "presence_1500_3500" in rep["masking_profile"]["hotspot_bands"]
+    assert 1.5 <= rep["masking_profile"]["recommended_max_duck_db"] <= 3.5
+
+    eff = rep["effort_profile"]["overall"]
+    assert eff["measured"] is True
+    assert eff["hnr_db"] is not None and eff["hnr_db"] > 5.0
+    assert eff["h1_h2_db"] is not None
+
+    sib = rep["sibilance_breath_profile"]
+    assert sib["measured"] is True
+    assert 7300.0 <= sib["sibilance_peak_hz"] <= 7900.0
+    assert sib["breath_frame_pct"] > 0.0
+
+    mp = rep["reference_master_profile"]
+    assert mp["measured"] is True
+    assert mp["phase_corr_low_150hz"] > 0.90
+    assert mp["integrated_lufs"] > -40.0 and mp["true_peak_dbtp"] <= 0.5
+
+
+def test_m1_profile_character_and_non_destructive_save(tmp_path: Path):
+    from coverharness.character import profile_character_audio
+    from coverharness.cli import build_parser
+
+    sr = 44100
+    dur = 3.0
+    t = np.linspace(0.0, dur, int(sr * dur), endpoint=False, dtype=np.float32)
+    # 轻柔气声参考：低幅、强基频、高频快速滚降
+    soft_y = (0.08 * np.sin(2.0 * np.pi * 320.0 * t) + 0.015 * np.sin(2.0 * np.pi * 640.0 * t)).astype(np.float32)
+    # 爆发实声参考：高幅、丰富高次谐波（平缓频谱斜率、低 H1-H2）
+    belt_y = (
+        0.18 * np.sin(2.0 * np.pi * 440.0 * t)
+        + 0.22 * np.sin(2.0 * np.pi * 880.0 * t)
+        + 0.16 * np.sin(2.0 * np.pi * 1320.0 * t)
+        + 0.12 * np.sin(2.0 * np.pi * 1760.0 * t)
+        + 0.09 * np.sin(2.0 * np.pi * 2200.0 * t)
+    ).astype(np.float32)
+
+    char_dir = tmp_path / "my_char"
+    char_dir.mkdir()
+    sf.write(str(char_dir / "ref_soft.wav"), soft_y, sr, subtype="FLOAT")
+    sf.write(str(char_dir / "ref_belt.wav"), belt_y, sr, subtype="FLOAT")
+
+    # 1. 手写 vocal_range 不得被覆盖
+    hand_range = {"comfortable_min_hz": 222.0, "target_p50_hz": 410.0, "target_p90_hz": 590.0, "ceiling_hz": 760.0}
+    (char_dir / "metadata.json").write_text(
+        json.dumps({"character": "my_char", "vocal_range": hand_range, "refs": {"soft": "ref_soft.wav", "belt": "ref_belt.wav"}}),
+        encoding="utf-8",
+    )
+    ap = profile_character_audio("my_char", char_dir=char_dir, save=True)
+    assert ap["measured"] is True and ap["profiled_refs_count"] == 2
+    assert ap["refs_profile"]["soft"]["effort"]["effort_label"] == "soft_breathy"
+    assert ap["refs_profile"]["belt"]["effort"]["effort_label"] == "strong_belt"
+
+    saved_meta = json.loads((char_dir / "metadata.json").read_text(encoding="utf-8"))
+    assert saved_meta["vocal_range"]["comfortable_min_hz"] == 222.0
+    assert saved_meta["acoustic_profile"]["profiled_refs_count"] == 2
+
+    # 2. 若原本无 vocal_range，则自动填充实测音域
+    char_dir2 = tmp_path / "auto_char"
+    char_dir2.mkdir()
+    sf.write(str(char_dir2 / "ref_10s.wav"), belt_y, sr, subtype="FLOAT")
+    profile_character_audio("auto_char", char_dir=char_dir2, save=True)
+    saved2 = json.loads((char_dir2 / "metadata.json").read_text(encoding="utf-8"))
+    assert 420.0 <= saved2["vocal_range"]["target_p50_hz"] <= 460.0
+
+    # 3. CLI 参数解析
+    parser = build_parser()
+    args = parser.parse_args(["profile-character", "--character", "my_char", "--char-dir", str(char_dir), "--dry-run"])
+    assert args.command == "profile-character" and args.dry_run is True
+
+
+
 
 

@@ -1,0 +1,607 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+coverharness/analyzers/features.py - V3 全景声学与乐理特征提取库
+
+为 song_profile.json、profile-character 自动角色建档与母带质检提供统一物理计算：
+  1. 曲调与大小调识别（Krumhansl-Schmuckler Chroma 模板匹配）
+  2. 发声强度、频谱倾斜、H1-H2、HNR 与共振峰质心（Vocal Tract / 亮度代理）
+  3. 全曲齿音主峰与换气声（Breath）分布
+  4. ERB/临界频带人声-伴奏 Mid 通道掩蔽热力图
+  5. ITU-R BS.1770-4 风格全曲母带指纹（LUFS / LRA / 4x True Peak / PSR / 相位相关性 / LTAS）
+  6. 节拍测算（可选 beat_this 优先，回退 librosa 抗倍频稳健估计）
+"""
+
+import math
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+
+_PITCH_CLASSES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
+# Krumhansl-Schmuckler 经典大/小调音级权重模板
+_KS_MAJOR = [6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88]
+_KS_MINOR = [6.33, 2.68, 3.52, 5.38, 2.60, 3.53, 2.54, 4.75, 3.98, 2.69, 3.34, 3.17]
+
+
+def _safe_db(val: float, floor: float = 1e-9) -> float:
+    return 20.0 * math.log10(max(float(val), floor))
+
+
+def estimate_key_scale(y_mono, sr: int) -> Dict[str, Any]:
+    """基于色度直方图 (Chroma) 与 Krumhansl-Schmuckler 模板识别曲调与大小调。"""
+    import librosa
+    import numpy as np
+
+    if y_mono is None or len(y_mono) < max(4096, sr // 2):
+        return {"measured": False}
+    try:
+        y_22k = librosa.resample(y_mono, orig_sr=sr, target_sr=22050) if sr != 22050 else y_mono.astype(np.float32)
+        chroma = librosa.feature.chroma_stft(y=y_22k, sr=22050, n_fft=4096, hop_length=1024)
+        profile = np.mean(chroma, axis=1).astype(np.float64)
+        if float(np.std(profile)) < 1e-6:
+            return {"measured": False}
+
+        maj_tpl = np.array(_KS_MAJOR, dtype=np.float64)
+        min_tpl = np.array(_KS_MINOR, dtype=np.float64)
+
+        best_corr = -2.0
+        second_corr = -2.0
+        best_tonic = 0
+        best_mode = "major"
+
+        for shift in range(12):
+            for mode, tpl in (("major", maj_tpl), ("minor", min_tpl)):
+                rotated = np.roll(tpl, shift)
+                corr = float(np.corrcoef(profile, rotated)[0, 1])
+                if corr > best_corr:
+                    second_corr = best_corr
+                    best_corr = corr
+                    best_tonic = shift
+                    best_mode = mode
+                elif corr > second_corr:
+                    second_corr = corr
+
+        tonic_name = _PITCH_CLASSES[best_tonic]
+        return {
+            "measured": True,
+            "key": f"{tonic_name} {best_mode}",
+            "tonic": tonic_name,
+            "mode": best_mode,
+            "correlation": round(best_corr, 3),
+            "confidence": round(max(0.0, min(1.0, (best_corr - max(second_corr, 0.0)) * 4.0 + best_corr * 0.5)), 3),
+        }
+    except Exception:
+        return {"measured": False}
+
+
+def analyze_vocal_effort(
+    y_mono,
+    sr: int,
+    f0_hz=None,
+    voiced_mask=None,
+    frame_sec: float = 512.0 / 22050.0,
+) -> Dict[str, Any]:
+    """
+    测算人声发声强度与音色生理特征（全曲/全角色通用）：
+      - spectral_tilt_db_per_oct: 250Hz–4000Hz 频谱滚降斜率（气声 ~ -12 dB/oct，强爆发 ~ -6 dB/oct）
+      - h1_h2_db: 基频与二次谐波电平差（正值偏大=气声/头声，接近0或负值=实声/胸声挤压）
+      - hnr_db: 自相关谐噪比（衡量声带闭合清晰度 vs 气声/颗粒噪声）
+      - formant_centroid_hz: 400–3800Hz 活跃浊音区加权频谱质心（声道长度/明亮度代理）
+      - effort_label: soft_breathy | balanced_modal | strong_belt
+    """
+    import numpy as np
+
+    if y_mono is None or len(y_mono) < 4096:
+        return {"measured": False}
+
+    n_fft = 2048
+    hop = max(256, int(round(frame_sec * sr)))
+    n_frames = (len(y_mono) - n_fft) // hop + 1
+    if n_frames < 4:
+        return {"measured": False}
+
+    frames = np.lib.stride_tricks.as_strided(
+        y_mono.astype(np.float32, copy=False),
+        shape=(n_frames, n_fft),
+        strides=(y_mono.astype(np.float32, copy=False).strides[0] * hop, y_mono.astype(np.float32, copy=False).strides[0]),
+    )
+    frame_rms = np.sqrt(np.mean(frames ** 2, axis=1) + 1e-12)
+    rms_th = max(float(np.percentile(frame_rms, 85)) * 0.15, 0.008)
+    active = frame_rms >= rms_th
+
+    if voiced_mask is not None and len(voiced_mask) > 0:
+        # 将 voiced_mask 对齐到当前帧数
+        idx_map = np.clip(np.round(np.linspace(0, len(voiced_mask) - 1, n_frames)).astype(int), 0, len(voiced_mask) - 1)
+        v_aligned = np.asarray(voiced_mask, dtype=bool)[idx_map]
+        f0_aligned = np.asarray(f0_hz, dtype=np.float32)[idx_map] if f0_hz is not None else None
+        active = active & v_aligned
+    else:
+        f0_aligned = None
+
+    act_idx = np.where(active)[0]
+    if len(act_idx) < 4:
+        return {"measured": False}
+
+    # 抽样上限 600 帧保证 CPU 速度极快
+    if len(act_idx) > 600:
+        act_idx = act_idx[np.linspace(0, len(act_idx) - 1, 600, dtype=int)]
+
+    win = np.hanning(n_fft).astype(np.float32)
+    sel = frames[act_idx] * win[None, :]
+    spec_mag = np.abs(np.fft.rfft(sel, axis=1))
+    spec_pow = spec_mag ** 2
+    freqs = np.fft.rfftfreq(n_fft, d=1.0 / sr)
+
+    # 1. Spectral tilt (250Hz - 4000Hz 按 1/2 倍频程子带均值 PSD 回归，避免高音谐波间隙的空 bin 扭曲斜率)
+    mean_psd = np.mean(spec_pow, axis=0)
+    band_edges = [250.0, 354.0, 500.0, 707.0, 1000.0, 1414.0, 2000.0, 2828.0, 4000.0]
+    band_x: List[float] = []
+    band_y: List[float] = []
+    peak_psd = float(np.max(mean_psd[(freqs >= 200.0) & (freqs <= 4000.0)])) + 1e-12
+    floor_psd = peak_psd * 1e-5  # -50 dB 相对底噪地板，防纯合成信号空频带掉到 -120dB
+    for b0, b1 in zip(band_edges[:-1], band_edges[1:]):
+        bm = (freqs >= b0) & (freqs < b1)
+        if np.any(bm):
+            val = max(float(np.mean(mean_psd[bm])), floor_psd)
+            band_x.append(math.log2(math.sqrt(b0 * b1)))
+            band_y.append(10.0 * math.log10(val))
+    if len(band_x) >= 4:
+        tilt_slope = float(np.polyfit(np.array(band_x), np.array(band_y), 1)[0])
+    else:
+        tilt_slope = -9.0
+
+    # 2. Formant centroid (400Hz - 3800Hz)
+    fmt_mask = (freqs >= 400.0) & (freqs <= 3800.0)
+    fmt_mag = np.mean(spec_mag[:, fmt_mask], axis=0)
+    fmt_centroid = float(np.sum(freqs[fmt_mask] * fmt_mag) / (np.sum(fmt_mag) + 1e-12))
+
+    # 3. H1-H2 & Autocorrelation HNR
+    h1_h2_vals: List[float] = []
+    hnr_vals: List[float] = []
+    df = sr / float(n_fft)
+
+    for k, fi in enumerate(act_idx):
+        f0_val = float(f0_aligned[fi]) if f0_aligned is not None else 0.0
+        if 75.0 <= f0_val <= 950.0:
+            # H1 vs H2 peak within ±12% of f0 and 2*f0
+            b1_lo = max(1, int(round(f0_val * 0.88 / df)))
+            b1_hi = min(len(freqs) - 1, int(round(f0_val * 1.12 / df)) + 1)
+            b2_lo = max(1, int(round(f0_val * 1.88 / df)))
+            b2_hi = min(len(freqs) - 1, int(round(f0_val * 2.12 / df)) + 1)
+            if b1_hi > b1_lo and b2_hi > b2_lo:
+                h1 = float(np.max(spec_mag[k, b1_lo:b1_hi]))
+                h2 = float(np.max(spec_mag[k, b2_lo:b2_hi]))
+                if h1 > 1e-7 and h2 > 1e-7:
+                    h1_h2_vals.append(20.0 * math.log10(h1 / h2))
+
+            # Autocorrelation HNR around expected lag sr / f0
+            lag = int(round(sr / f0_val))
+            frame_raw = frames[fi]
+            if 10 <= lag < n_fft // 2:
+                e0 = float(np.dot(frame_raw, frame_raw)) + 1e-12
+                lo_l = max(2, lag - 3)
+                hi_l = min(n_fft - 1, lag + 4)
+                r_max = max(
+                    float(np.dot(frame_raw[:-l], frame_raw[l:])) / (float(np.sqrt(np.dot(frame_raw[:-l], frame_raw[:-l]) * np.dot(frame_raw[l:], frame_raw[l:]))) + 1e-12)
+                    for l in range(lo_l, hi_l)
+                )
+                r_max = max(0.01, min(0.9995, r_max))
+                hnr_vals.append(10.0 * math.log10(r_max / (1.0 - r_max)))
+
+    h1_h2_med = round(float(np.median(h1_h2_vals)), 2) if h1_h2_vals else None
+    hnr_med = round(float(np.clip(np.median(hnr_vals), -5.0, 35.0)), 2) if hnr_vals else None
+    active_rms_db = round(_safe_db(float(np.sqrt(np.mean(frame_rms[act_idx] ** 2)))), 2)
+
+    # 综合推断发声强度标签（纯物理：频谱斜率 + H1-H2 + 响度）
+    if tilt_slope <= -11.0 or (h1_h2_med is not None and h1_h2_med >= 8.5 and tilt_slope <= -9.5):
+        effort_label = "soft_breathy"
+    elif tilt_slope >= -7.2 or (h1_h2_med is not None and h1_h2_med <= 1.5 and active_rms_db >= -18.0):
+        effort_label = "strong_belt"
+    else:
+        effort_label = "balanced_modal"
+
+    return {
+        "measured": True,
+        "active_rms_db": active_rms_db,
+        "spectral_tilt_db_per_oct": round(tilt_slope, 2),
+        "h1_h2_db": h1_h2_med,
+        "hnr_db": hnr_med,
+        "formant_centroid_hz": round(fmt_centroid, 1),
+        "effort_label": effort_label,
+    }
+
+
+def analyze_sibilance_and_breath(
+    y_mono,
+    sr: int,
+    voiced_mask=None,
+) -> Dict[str, Any]:
+    """全曲精准齿音中心频点（5.8–9.2kHz）与非浊音换气声（Breath）能量分布分析。"""
+    import numpy as np
+    from scipy.signal import butter, sosfilt
+
+    if y_mono is None or len(y_mono) < 4096 or sr * 0.5 <= 9500.0:
+        return {"measured": False}
+
+    nyq = sr * 0.5
+    sos_sib = butter(2, [5800.0 / nyq, 9200.0 / nyq], btype="band", output="sos")
+    sos_body = butter(2, [350.0 / nyq, 2500.0 / nyq], btype="band", output="sos")
+    sos_hi = butter(2, [2000.0 / nyq, min(10000.0, nyq * 0.9) / nyq], btype="band", output="sos")
+    sos_lo = butter(2, [100.0 / nyq, 600.0 / nyq], btype="band", output="sos")
+
+    y_sib = sosfilt(sos_sib, y_mono).astype(np.float32)
+    y_body = sosfilt(sos_body, y_mono).astype(np.float32)
+    y_hi = sosfilt(sos_hi, y_mono).astype(np.float32)
+    y_lo = sosfilt(sos_lo, y_mono).astype(np.float32)
+
+    hop = max(1, int(sr * 0.02))  # 20ms
+    nf = len(y_mono) // hop
+    if nf < 10:
+        return {"measured": False}
+
+    full_rms = np.sqrt(np.mean(y_mono[: nf * hop].reshape(nf, hop) ** 2, axis=1) + 1e-12)
+    sib_rms = np.sqrt(np.mean(y_sib[: nf * hop].reshape(nf, hop) ** 2, axis=1) + 1e-12)
+    body_rms = np.sqrt(np.mean(y_body[: nf * hop].reshape(nf, hop) ** 2, axis=1) + 1e-12)
+    hi_rms = np.sqrt(np.mean(y_hi[: nf * hop].reshape(nf, hop) ** 2, axis=1) + 1e-12)
+    lo_rms = np.sqrt(np.mean(y_lo[: nf * hop].reshape(nf, hop) ** 2, axis=1) + 1e-12)
+
+    act = body_rms >= max(float(np.percentile(body_rms, 85)) * 0.15, 0.008)
+    if int(act.sum()) < 5:
+        return {"measured": False}
+
+    body_med = float(np.median(body_rms[act]))
+    sib_crest_db = round(_safe_db(float(np.percentile(sib_rms[act], 95))) - _safe_db(body_med), 2)
+    sib_burst_mask = act & (sib_rms >= body_med * 0.35)
+    sib_burst_pct = round(float(np.sum(sib_burst_mask) / max(int(act.sum()), 1) * 100.0), 1)
+
+    # 全曲活跃齿音突发帧加窗 PSD 精确定位主峰频率
+    top_th = float(np.percentile(sib_rms[act], 80))
+    burst_idx = np.where(act & (sib_rms >= top_th))[0]
+    if len(burst_idx) > 600:
+        burst_idx = burst_idx[np.linspace(0, len(burst_idx) - 1, 600, dtype=int)]
+    win_fft = min(2048, max(512, hop * 2))
+    hann = np.hanning(win_fft).astype(np.float32)
+    psd_acc = np.zeros(win_fft // 2 + 1, dtype=np.float64)
+    for fi in burst_idx:
+        c0 = min(int(fi * hop), len(y_sib) - win_fft)
+        if c0 >= 0:
+            psd_acc += np.abs(np.fft.rfft(y_sib[c0 : c0 + win_fft] * hann)) ** 2
+    freqs_s = np.fft.rfftfreq(win_fft, d=1.0 / sr)
+    m_band = (freqs_s >= 5800.0) & (freqs_s <= 9200.0)
+    peak_hz = float(freqs_s[m_band][int(np.argmax(psd_acc[m_band]))]) if np.any(m_band) and float(np.sum(psd_acc)) > 0 else 7200.0
+
+    # 非浊音气口检测：非强基频段 + 中低电平 + 高频气流能量高于低频基音能量
+    p85_full = float(np.percentile(full_rms, 85))
+    if voiced_mask is not None and len(voiced_mask) > 0:
+        idx_map = np.clip(np.round(np.linspace(0, len(voiced_mask) - 1, nf)).astype(int), 0, len(voiced_mask) - 1)
+        unvoiced = ~np.asarray(voiced_mask, dtype=bool)[idx_map]
+    else:
+        unvoiced = full_rms < p85_full * 0.35
+
+    breath_mask = (
+        unvoiced
+        & (full_rms >= 0.004)
+        & (full_rms < max(p85_full * 0.35, 0.02))
+        & (hi_rms > lo_rms * 1.15)
+    )
+    breath_pct = round(float(np.mean(breath_mask) * 100.0), 1)
+    voc_med_db = _safe_db(float(np.median(full_rms[act])))
+    if int(breath_mask.sum()) >= 3:
+        breath_rms_db = round(_safe_db(float(np.median(full_rms[breath_mask]))), 2)
+        breath_rel_db = round(breath_rms_db - voc_med_db, 2)
+    else:
+        breath_rms_db = -90.0
+        breath_rel_db = -60.0
+
+    return {
+        "measured": True,
+        "sibilance_peak_hz": round(peak_hz, 1),
+        "sibilance_crest_db": sib_crest_db,
+        "sibilance_burst_pct": sib_burst_pct,
+        "breath_frame_pct": breath_pct,
+        "breath_median_rms_db": breath_rms_db,
+        "breath_to_vocal_db": breath_rel_db,
+    }
+
+
+def analyze_erb_masking(voc_mono, inst_y, sr: int) -> Dict[str, Any]:
+    """
+    心理声学关键频带人声 vs 伴奏 Mid 通道掩蔽热力图（ERB/临界频带逻辑）：
+    测量人声活跃帧上，伴奏中置 (Mid) 能量减去人声能量的差值（正值=伴奏压过人声，急需动态挖槽）。
+    """
+    import numpy as np
+
+    if voc_mono is None or inst_y is None or len(voc_mono) < 4096:
+        return {"measured": False}
+
+    inst_mid = 0.5 * (inst_y[:, 0] + inst_y[:, 1]) if (inst_y.ndim == 2 and inst_y.shape[1] >= 2) else inst_y
+    n = min(len(voc_mono), len(inst_mid))
+    if n < 4096:
+        return {"measured": False}
+
+    n_fft = 4096
+    hop = 1024
+    nf = (n - n_fft) // hop + 1
+    if nf < 4:
+        return {"measured": False}
+
+    vm = voc_mono[:n].astype(np.float32, copy=False)
+    im = inst_mid[:n].astype(np.float32, copy=False)
+    v_frames = np.lib.stride_tricks.as_strided(vm, shape=(nf, n_fft), strides=(vm.strides[0] * hop, vm.strides[0]))
+    i_frames = np.lib.stride_tricks.as_strided(im, shape=(nf, n_fft), strides=(im.strides[0] * hop, im.strides[0]))
+
+    v_rms = np.sqrt(np.mean(v_frames ** 2, axis=1) + 1e-12)
+    act = v_rms >= max(float(np.percentile(v_rms, 85)) * 0.15, 0.01)
+    if int(act.sum()) < 4:
+        return {"measured": False}
+
+    act_idx = np.where(act)[0]
+    if len(act_idx) > 600:
+        act_idx = act_idx[np.linspace(0, len(act_idx) - 1, 600, dtype=int)]
+
+    win = np.hanning(n_fft).astype(np.float32)
+    v_psd = np.mean(np.abs(np.fft.rfft(v_frames[act_idx] * win[None, :], axis=1)) ** 2, axis=0)
+    i_psd = np.mean(np.abs(np.fft.rfft(i_frames[act_idx] * win[None, :], axis=1)) ** 2, axis=0)
+    freqs = np.fft.rfftfreq(n_fft, d=1.0 / sr)
+
+    band_defs = [
+        ("warmth_150_350", 150.0, 350.0),
+        ("mud_350_600", 350.0, 600.0),
+        ("nasal_600_1500", 600.0, 1500.0),
+        ("presence_1500_3500", 1500.0, 3500.0),
+        ("brilliance_3500_6000", 3500.0, 6000.0),
+    ]
+    bands: Dict[str, Any] = {}
+    hotspots: List[str] = []
+    worst_conflict = -20.0
+
+    for name, f_lo, f_hi in band_defs:
+        m = (freqs >= f_lo) & (freqs <= f_hi)
+        v_e = float(np.sum(v_psd[m])) + 1e-12
+        i_e = float(np.sum(i_psd[m])) + 1e-12
+        v_db = 10.0 * math.log10(v_e)
+        i_db = 10.0 * math.log10(i_e)
+        diff = round(i_db - v_db, 2)
+        bands[name] = {
+            "vocal_band_db": round(v_db, 2),
+            "inst_mid_band_db": round(i_db, 2),
+            "inst_minus_vocal_db": diff,
+        }
+        if name in ("mud_350_600", "nasal_600_1500", "presence_1500_3500", "brilliance_3500_6000"):
+            worst_conflict = max(worst_conflict, diff)
+            if diff >= -2.0:
+                hotspots.append(name)
+
+    # 根据最严重的中频冲突给出安全范围内的动态挖槽深度建议 (1.5~3.5 dB)
+    rec_duck = round(float(max(1.5, min(3.5, 2.0 + (worst_conflict + 2.0) * 0.25))), 2)
+    return {
+        "measured": True,
+        "bands": bands,
+        "hotspot_bands": hotspots,
+        "worst_mid_conflict_db": round(worst_conflict, 2),
+        "recommended_max_duck_db": rec_duck,
+    }
+
+
+def _k_weight_sos(sr: int):
+    """生成近似 ITU-R BS.1770-4 两级 K-weighting 滤波器（+4dB 高架 + 38Hz 高通）。"""
+    import numpy as np
+    from scipy.signal import butter
+
+    # Stage 1: RBJ High-Shelf (+4.0 dB @ 1681.97 Hz, Q = 0.7072)
+    f0 = 1681.974450955533
+    gain_db = 3.999843853973347
+    q = 0.7071752369554196
+    A = 10.0 ** (gain_db / 40.0)
+    w0 = 2.0 * math.pi * f0 / float(sr)
+    cos_w0 = math.cos(w0)
+    sin_w0 = math.sin(w0)
+    alpha = sin_w0 / (2.0 * q)
+    sqrt_A = math.sqrt(A)
+
+    b0 = A * ((A + 1.0) + (A - 1.0) * cos_w0 + 2.0 * sqrt_A * alpha)
+    b1 = -2.0 * A * ((A - 1.0) + (A + 1.0) * cos_w0)
+    b2 = A * ((A + 1.0) + (A - 1.0) * cos_w0 - 2.0 * sqrt_A * alpha)
+    a0 = (A + 1.0) - (A - 1.0) * cos_w0 + 2.0 * sqrt_A * alpha
+    a1 = 2.0 * ((A - 1.0) - (A + 1.0) * cos_w0)
+    a2 = (A + 1.0) - (A - 1.0) * cos_w0 - 2.0 * sqrt_A * alpha
+    shelf_sos = np.array([[b0 / a0, b1 / a0, b2 / a0, 1.0, a1 / a0, a2 / a0]], dtype=np.float64)
+
+    # Stage 2: 2nd-order High-Pass @ 38.14 Hz
+    hp_sos = butter(2, min(38.13547087602444 / (0.5 * sr), 0.45), btype="high", output="sos")
+    return np.vstack([shelf_sos, hp_sos])
+
+
+def analyze_master_fingerprint(wav_path: Path) -> Dict[str, Any]:
+    """
+    计算音频（原曲参考或成品母带）的完整客观母带指纹（纯 NumPy/SciPy，零外部进程开销）：
+      - integrated_lufs (ITU-R BS.1770-4 K-weighted + 双门控)
+      - lra_lu (EBU Tech 3342: 3s 短时响度 P95 - P10)
+      - true_peak_dbtp (4x 超采样真峰值)
+      - psr_db (Peak-to-Short-Term Ratio: True Peak - P95_short_term_lufs)
+      - phase_corr_full / phase_corr_low_150hz (立体声单声道兼容性)
+      - ltas_tilt_db (2–8kHz 相对 100–500Hz 长时平均频谱斜率)
+    """
+    import numpy as np
+    import soundfile as sf
+    from scipy.signal import butter, resample_poly, sosfilt
+
+    if not wav_path.is_file():
+        return {"measured": False}
+    y, sr = sf.read(str(wav_path), dtype="float32")
+    if y.size == 0 or sr < 8000:
+        return {"measured": False}
+
+    is_stereo = y.ndim == 2 and y.shape[1] >= 2
+    ch_arr = y[:, :2].astype(np.float64) if is_stereo else y.reshape(-1, 1).astype(np.float64)
+    n = ch_arr.shape[0]
+    if n < int(sr * 0.5):
+        return {"measured": False}
+
+    # 1. K-weighted Integrated LUFS (400ms block, 100ms hop)
+    sos_k = _k_weight_sos(sr)
+    yk = np.column_stack([sosfilt(sos_k, ch_arr[:, c]) for c in range(ch_arr.shape[1])])
+    blk = max(1, int(round(0.4 * sr)))
+    hop = max(1, int(round(0.1 * sr)))
+    nb = (n - blk) // hop + 1
+    block_lufs: List[float] = []
+    block_z: List[float] = []
+    for i in range(nb):
+        s0 = i * hop
+        seg = yk[s0 : s0 + blk]
+        z_sum = float(np.sum(np.mean(seg ** 2, axis=0)))
+        l_val = -0.691 + 10.0 * math.log10(max(z_sum, 1e-12))
+        block_lufs.append(l_val)
+        block_z.append(z_sum)
+
+    b_lufs = np.array(block_lufs, dtype=np.float64)
+    b_z = np.array(block_z, dtype=np.float64)
+    abs_mask = b_lufs > -70.0
+    if np.any(abs_mask):
+        ungated_lufs = -0.691 + 10.0 * math.log10(max(float(np.mean(b_z[abs_mask])), 1e-12))
+        rel_mask = abs_mask & (b_lufs > ungated_lufs - 10.0)
+        int_lufs = -0.691 + 10.0 * math.log10(max(float(np.mean(b_z[rel_mask])), 1e-12)) if np.any(rel_mask) else ungated_lufs
+    else:
+        int_lufs = -70.0
+
+    # 2. Short-term (3.0s, 0.5s hop) -> LRA (EBU Tech 3342) & P95 Short-Term
+    st_blk = max(1, int(round(3.0 * sr)))
+    st_hop = max(1, int(round(0.5 * sr)))
+    st_vals: List[float] = []
+    if n >= st_blk:
+        ns = (n - st_blk) // st_hop + 1
+        for i in range(ns):
+            s0 = i * st_hop
+            z_sum = float(np.sum(np.mean(yk[s0 : s0 + st_blk] ** 2, axis=0)))
+            st_vals.append(-0.691 + 10.0 * math.log10(max(z_sum, 1e-12)))
+    else:
+        st_vals = list(block_lufs)
+
+    st_arr = np.array(st_vals, dtype=np.float64)
+    st_abs = st_arr[st_arr > -70.0]
+    if len(st_abs) >= 2:
+        st_mean_lufs = -0.691 + 10.0 * math.log10(max(float(np.mean(10.0 ** ((st_abs + 0.691) / 10.0))), 1e-12))
+        st_rel = st_abs[st_abs >= st_mean_lufs - 20.0]
+        if len(st_rel) >= 2:
+            lra_lu = float(np.percentile(st_rel, 95) - np.percentile(st_rel, 10))
+            st_p95 = float(np.percentile(st_rel, 95))
+        else:
+            lra_lu = 0.0
+            st_p95 = float(np.max(st_abs))
+    else:
+        lra_lu = 0.0
+        st_p95 = int_lufs
+
+    # 3. 4x Oversampled True Peak (分块防内存峰值)
+    max_tp_lin = 1e-9
+    chunk_len = sr * 4
+    for s0 in range(0, n, chunk_len):
+        sub = ch_arr[s0 : min(n, s0 + chunk_len)]
+        if len(sub) < 16:
+            max_tp_lin = max(max_tp_lin, float(np.max(np.abs(sub))))
+            continue
+        # 仅在样本峰值接近或高于当前最大值 70% 时做 4x 重采样提速
+        if float(np.max(np.abs(sub))) >= max_tp_lin * 0.70:
+            up = resample_poly(sub, 4, 1, axis=0)
+            max_tp_lin = max(max_tp_lin, float(np.max(np.abs(up))))
+    tp_dbtp = 20.0 * math.log10(max(max_tp_lin, 1e-9))
+    psr_db = tp_dbtp - st_p95
+
+    # 4. Stereo Phase Correlation (Full & <150Hz)
+    if is_stereo:
+        L = ch_arr[:, 0]
+        R = ch_arr[:, 1]
+        corr_full = float(np.dot(L, R) / (math.sqrt(float(np.dot(L, L) * np.dot(R, R))) + 1e-12))
+        sos_lp = butter(2, min(150.0 / (0.5 * sr), 0.45), btype="low", output="sos")
+        Ll = sosfilt(sos_lp, L)
+        Rl = sosfilt(sos_lp, R)
+        corr_low = float(np.dot(Ll, Rl) / (math.sqrt(float(np.dot(Ll, Ll) * np.dot(Rl, Rl))) + 1e-12))
+    else:
+        corr_full = 1.0
+        corr_low = 1.0
+
+    # 5. Macro LTAS Tilt (2-8kHz vs 100-500Hz)
+    mono = np.mean(ch_arr, axis=1).astype(np.float32)
+    n_fft = 4096
+    hop_f = 2048
+    if len(mono) >= n_fft:
+        nf_m = (len(mono) - n_fft) // hop_f + 1
+        step = max(1, nf_m // 400)
+        idx_m = np.arange(0, nf_m, step)
+        win = np.hanning(n_fft).astype(np.float32)
+        psd_acc = np.zeros(n_fft // 2 + 1, dtype=np.float64)
+        for fi in idx_m:
+            s0 = int(fi * hop_f)
+            psd_acc += np.abs(np.fft.rfft(mono[s0 : s0 + n_fft] * win)) ** 2
+        freqs = np.fft.rfftfreq(n_fft, d=1.0 / sr)
+        lo_e = float(np.sum(psd_acc[(freqs >= 100.0) & (freqs <= 500.0)])) + 1e-12
+        hi_e = float(np.sum(psd_acc[(freqs >= 2000.0) & (freqs <= 8000.0)])) + 1e-12
+        ltas_tilt = 10.0 * math.log10(hi_e / lo_e)
+    else:
+        ltas_tilt = 0.0
+
+    return {
+        "measured": True,
+        "integrated_lufs": round(int_lufs, 2),
+        "lra_lu": round(lra_lu, 2),
+        "short_term_p95_lufs": round(st_p95, 2),
+        "true_peak_dbtp": round(tp_dbtp, 2),
+        "psr_db": round(psr_db, 2),
+        "phase_corr_full": round(corr_full, 3),
+        "phase_corr_low_150hz": round(corr_low, 3),
+        "ltas_tilt_db": round(ltas_tilt, 2),
+    }
+
+
+def estimate_tempo_profile(inst_mono, sr: int) -> Dict[str, Any]:
+    """测算曲目 BPM 及节拍音符毫秒表：优先可选 beat_this，默认回退 librosa 稳健估计。"""
+    import librosa
+    import numpy as np
+
+    if inst_mono is None or len(inst_mono) < max(4096, sr * 2):
+        return {"measured": False}
+
+    bpm = 0.0
+    backend = "librosa"
+
+    # 1. 可选 CPJKU/beat_this（若环境已安装）
+    try:
+        from beat_this.inference import Audio2Beats  # type: ignore
+
+        tracker = Audio2Beats(checkpoint_path="final0", device="cpu", dbn=False)
+        beats, _downbeats = tracker(inst_mono.astype(np.float32), sr)
+        beats_arr = np.asarray(beats, dtype=np.float64)
+        if len(beats_arr) >= 4:
+            ibis = np.diff(beats_arr)
+            med_ibi = float(np.median(ibis[(ibis > 0.25) & (ibis < 1.5)]))
+            if med_ibi > 0:
+                bpm = 60.0 / med_ibi
+                backend = "beat_this"
+    except Exception:
+        pass
+
+    # 2. 默认回退 librosa.beat.beat_track
+    if not (45.0 <= bpm <= 220.0):
+        try:
+            inst_22k = librosa.resample(inst_mono, orig_sr=sr, target_sr=22050) if sr != 22050 else inst_mono
+            tempo_est, _ = librosa.beat.beat_track(y=inst_22k, sr=22050)
+            bpm = float(np.atleast_1d(tempo_est)[0])
+            backend = "librosa"
+        except Exception:
+            return {"measured": False}
+
+    if not (45.0 <= bpm <= 220.0):
+        return {"measured": False}
+
+    beat_ms = 60000.0 / bpm
+    return {
+        "measured": True,
+        "tempo_backend": backend,
+        "tempo_bpm": round(bpm, 1),
+        "beat_ms": round(beat_ms, 1),
+        "delay_1_4_ms": round(beat_ms, 1),
+        "delay_1_8_ms": round(beat_ms / 2.0, 1),
+        "delay_1_8d_ms": round(beat_ms * 0.75, 1),
+        "pre_delay_1_16_ms": round(beat_ms / 4.0, 1),
+        "pre_delay_1_32_ms": round(beat_ms / 8.0, 1),
+    }

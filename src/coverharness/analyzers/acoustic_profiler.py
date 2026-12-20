@@ -8,8 +8,17 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from ..character import normalize_character_profile
+from ..f0 import estimate_vibrato, extract_f0_contour
 from ..interfaces import AnalyzerPlugin, JobContext
 from ..registry import ANALYZERS
+from .features import (
+    analyze_erb_masking,
+    analyze_master_fingerprint,
+    analyze_sibilance_and_breath,
+    analyze_vocal_effort,
+    estimate_key_scale,
+    estimate_tempo_profile,
+)
 
 
 def _to_mono(y):
@@ -252,19 +261,18 @@ class AcousticProfilerAnalyzer(AnalyzerPlugin):
         voc_y, sr = sf.read(str(clean_path), dtype="float32")
         voc_m = _to_mono(voc_y)
 
-        # 1. 基频与角色黄金音域匹配（对 YIN 单帧毛刺做 3 帧中值滤波）
-        from scipy.ndimage import median_filter
-
+        # 1. 基频与角色黄金音域匹配（通过统一高精度 F0 层：SwiftF0 优先，回退抗八度毛刺 YIN）
         voc_22k = librosa.resample(voc_m, orig_sr=sr, target_sr=22050) if sr != 22050 else voc_m
         rms_22k = librosa.feature.rms(y=voc_22k, frame_length=2048, hop_length=512)[0]
-        f0 = median_filter(
-            librosa.yin(voc_22k, fmin=70.0, fmax=1100.0, sr=22050, frame_length=2048, hop_length=512),
-            size=3,
+        f0, _f0_conf, f0_backend = extract_f0_contour(
+            voc_m, sr=sr, fmin=70.0, fmax=1100.0, hop_length=512, target_sr=22050
         )
         n = min(len(rms_22k), len(f0))
         rms_22k, f0 = rms_22k[:n], f0[:n]
         rms_th = max(float(np.percentile(rms_22k, 90)) * 0.12, 0.008)
         voiced = (rms_22k >= rms_th) & np.isfinite(f0) & (f0 >= 75.0) & (f0 <= 1050.0)
+        f0_frame_sec = 512.0 / 22050.0
+        vibrato_global = estimate_vibrato(f0, voiced, f0_frame_sec)
 
         vocal_range = (character_profile or {}).get("vocal_range", {})
         svc_meta = (character_profile or {}).get("seedvc", {})
@@ -317,6 +325,7 @@ class AcousticProfilerAnalyzer(AnalyzerPlugin):
             wide_range_pinched = False
 
         pitch_profile = {
+            "f0_backend": f0_backend,
             "src_p10_hz": round(p10, 1),
             "src_p50_hz": round(p50, 1),
             "src_p90_hz": round(p90, 1),
@@ -338,17 +347,27 @@ class AcousticProfilerAnalyzer(AnalyzerPlugin):
             "relief_projected_p90_hz": round(relief_p90, 1),
             "relief_below_comfort_min_pct": round(relief_low_pct, 1),
             "wide_range_pinched": wide_range_pinched,
+            "vibrato": vibrato_global,
         }
 
-        # 2. 段落结构、立体声宽度 (M/S) 与 BPM 节拍测算
+        # 2. 段落结构、立体声宽度 (M/S)、BPM 节拍、曲调与 ERB 掩蔽热力图
         structure: Dict[str, Any] = {}
         stereo_profile: Dict[str, Any] = {"measured": False, "recommended_sidechain_mode": "stereo"}
         tempo_profile: Dict[str, Any] = {"measured": False}
+        masking_profile: Dict[str, Any] = {"measured": False}
+        key_profile: Dict[str, Any] = {"measured": False}
         if inst_path.is_file():
             inst_y, isr = sf.read(str(inst_path), dtype="float32")
             inst_m = _to_mono(inst_y)
             if isr != sr:
                 inst_m = librosa.resample(inst_m, orig_sr=isr, target_sr=sr)
+                if inst_y.ndim == 2 and inst_y.shape[1] >= 2:
+                    inst_y = np.stack(
+                        [librosa.resample(inst_y[:, 0], orig_sr=isr, target_sr=sr), librosa.resample(inst_y[:, 1], orig_sr=isr, target_sr=sr)],
+                        axis=1,
+                    )
+                else:
+                    inst_y = inst_m
             structure = _segment_song_structure(voc_m, inst_m, sr)
 
             # M/S 立体声宽度测算（决定侧链应采用 ms_mid 还是 stereo）
@@ -366,25 +385,87 @@ class AcousticProfilerAnalyzer(AnalyzerPlugin):
                     "recommended_sidechain_mode": "ms_mid" if ms_ratio_db > -12.0 else "stereo",
                 }
 
-            # BPM 节拍测算（用于 Pre-Delay 与 Delay 音符时值对齐）
-            try:
-                inst_22k = librosa.resample(inst_m, orig_sr=sr, target_sr=22050) if sr != 22050 else inst_m
-                tempo_est, _ = librosa.beat.beat_track(y=inst_22k, sr=22050)
-                bpm = float(np.atleast_1d(tempo_est)[0])
-                if 45.0 <= bpm <= 220.0:
-                    beat_ms = 60000.0 / bpm
-                    tempo_profile = {
-                        "measured": True,
-                        "tempo_bpm": round(bpm, 1),
-                        "beat_ms": round(beat_ms, 1),
-                        "delay_1_4_ms": round(beat_ms, 1),
-                        "delay_1_8_ms": round(beat_ms / 2.0, 1),
-                        "delay_1_8d_ms": round(beat_ms * 0.75, 1),
-                        "pre_delay_1_16_ms": round(beat_ms / 4.0, 1),
-                        "pre_delay_1_32_ms": round(beat_ms / 8.0, 1),
+            tempo_profile = estimate_tempo_profile(inst_m, sr)
+            key_profile = estimate_key_scale(inst_m, sr)
+            masking_profile = analyze_erb_masking(voc_m, inst_y, sr)
+        else:
+            key_profile = estimate_key_scale(voc_m, sr)
+
+        # 2.5 分段落音域与发声强度画像（让 AI 直观对比主歌/副歌音高与发声力度）
+        section_pitch_profiles: List[Dict[str, Any]] = []
+        effort_by_section: Dict[str, Any] = {}
+        eff_pitch = relief_pitch if (low_register_pct > 15.0 and max_safe_pitch > rec_vocal_pitch) else rec_vocal_pitch
+        for idx_s, sec in enumerate(structure.get("sections", [])):
+            s_sec = float(sec["start_sec"])
+            e_sec = float(sec["end_sec"])
+            f_i0 = max(0, int(round(s_sec / f0_frame_sec)))
+            f_i1 = min(len(f0), int(round(e_sec / f0_frame_sec)))
+            v_sec = voiced[f_i0:f_i1]
+            f_sec = f0[f_i0:f_i1]
+            sec_entry: Dict[str, Any] = {
+                "index": idx_s,
+                "type": sec["type"],
+                "start_sec": sec["start_sec"],
+                "end_sec": sec["end_sec"],
+                "has_vocal": bool(sec.get("has_vocal", False)),
+            }
+            if int(np.sum(v_sec)) >= 8:
+                vf_s = f_sec[v_sec]
+                s_p10 = float(np.percentile(vf_s, 10))
+                s_p50 = float(np.percentile(vf_s, 50))
+                s_p90 = float(np.percentile(vf_s, 90))
+                scale_p = 2.0 ** (eff_pitch / 12.0)
+                sec_entry.update(
+                    {
+                        "src_p10_hz": round(s_p10, 1),
+                        "src_p50_hz": round(s_p50, 1),
+                        "src_p90_hz": round(s_p90, 1),
+                        "projected_p10_hz": round(s_p10 * scale_p, 1),
+                        "projected_p90_hz": round(s_p90 * scale_p, 1),
+                        "range_semitones": round(12.0 * float(np.log2(max(s_p90, 1.0) / max(s_p10, 1.0))), 1),
+                        "below_comfort_min_pct": round(float(np.mean((vf_s * scale_p) < comfort_min) * 100.0), 1),
+                        "above_ceiling_pct": round(float(np.mean((vf_s * scale_p) > ceiling_hz) * 100.0), 1),
+                        "vibrato": estimate_vibrato(f_sec, v_sec, f0_frame_sec),
                     }
-            except Exception:
-                pass
+                )
+            section_pitch_profiles.append(sec_entry)
+
+        # 全曲及按 sparse/dense 汇总的发声强度与频谱倾斜 (Spectral Tilt / H1-H2 / HNR)
+        effort_overall = analyze_vocal_effort(voc_m, sr, f0_hz=f0, voiced_mask=voiced, frame_sec=f0_frame_sec)
+        for stype in ("sparse", "dense"):
+            segs_y = []
+            segs_f0 = []
+            segs_v = []
+            for sec in structure.get("sections", []):
+                if sec.get("type") != stype or not sec.get("has_vocal"):
+                    continue
+                s0_a = max(0, int(round(float(sec["start_sec"]) * sr)))
+                s1_a = min(len(voc_m), int(round(float(sec["end_sec"]) * sr)))
+                f0_a = max(0, int(round(float(sec["start_sec"]) / f0_frame_sec)))
+                f1_a = min(len(f0), int(round(float(sec["end_sec"]) / f0_frame_sec)))
+                if s1_a > s0_a + 2048 and f1_a > f0_a:
+                    segs_y.append(voc_m[s0_a:s1_a])
+                    segs_f0.append(f0[f0_a:f1_a])
+                    segs_v.append(voiced[f0_a:f1_a])
+            if segs_y:
+                effort_by_section[stype] = analyze_vocal_effort(
+                    np.concatenate(segs_y),
+                    sr,
+                    f0_hz=np.concatenate(segs_f0),
+                    voiced_mask=np.concatenate(segs_v),
+                    frame_sec=f0_frame_sec,
+                )
+
+        effort_profile: Dict[str, Any] = {
+            "overall": effort_overall,
+            "by_section": effort_by_section,
+        }
+
+        # 全曲齿音中心频点与气口分布画像
+        sibilance_breath_profile = analyze_sibilance_and_breath(voc_m, sr, voiced_mask=voiced)
+
+        # 原曲全曲母带参考指纹 (LUFS / LRA / True Peak / PSR / 相位相关性 / LTAS)
+        reference_master_profile = analyze_master_fingerprint(ctx.input_wav) if ctx.input_wav.is_file() else {"measured": False}
 
         # 3. 原曲混响浓度、衰减时长 (RT60) 与明暗度分析 (reverb_tail vs clean_vocals)
         reverb_profile: Dict[str, Any] = {"measured": False}
@@ -468,10 +549,16 @@ class AcousticProfilerAnalyzer(AnalyzerPlugin):
 
         return {
             "pitch_profile": pitch_profile,
+            "section_pitch_profiles": section_pitch_profiles,
+            "key_profile": key_profile,
             "structure": structure,
             "tempo_profile": tempo_profile,
             "stereo_profile": stereo_profile,
+            "masking_profile": masking_profile,
+            "effort_profile": effort_profile,
+            "sibilance_breath_profile": sibilance_breath_profile,
             "reverb_profile": reverb_profile,
             "spectral_profile": spectral_profile,
             "harmony_profile": harmony_profile,
+            "reference_master_profile": reference_master_profile,
         }
