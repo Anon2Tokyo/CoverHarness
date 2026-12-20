@@ -42,7 +42,7 @@ def _make_ctx(job_dir: Path, character: Optional[str] = None, song_title: str = 
     meta: Dict[str, Any] = {}
     if meta_file.is_file():
         try:
-            meta = json.loads(meta_file.read_text(encoding="utf-8"))
+            meta = json.loads(meta_file.read_text(encoding="utf-8-sig"))
         except Exception:
             meta = {}
     title = song_title or meta.get("song_title") or job_dir.name

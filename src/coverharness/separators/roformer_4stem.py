@@ -476,13 +476,16 @@ class Roformer4StemSeparator(SeparatorPlugin):
         }
 
         # 1. BS-RoFormer 人声/伴奏分离
+        # 注意: 必须使用 use_soundfile=True 且不启用 chunk_duration，因为 audio-separator 的
+        # AudioChunker/write_audio_pydub 会用 pydub.AudioSegment 读取/写出 WAV，而 pydub 会将
+        # IEEE 32-bit float (pcm_f32le) 误解析为 int32 导致波形严重畸变，并将输出偷偷截断为 int16。
         sep1 = Separator(
             output_dir=str(ctx.job_dir),
             model_file_dir=str(SEPARATOR_MODEL_DIR),
             output_format="WAV",
-            normalization_threshold=0.9,
+            normalization_threshold=1.0,
+            use_soundfile=True,
             use_autocast=True,
-            chunk_duration=60,
             mdxc_params=mdxc_params,
         )
         sep1.load_model(model_filename=roformer_model)
@@ -505,9 +508,9 @@ class Roformer4StemSeparator(SeparatorPlugin):
             output_dir=str(ctx.job_dir),
             model_file_dir=str(SEPARATOR_MODEL_DIR),
             output_format="WAV",
-            normalization_threshold=0.9,
+            normalization_threshold=1.0,
+            use_soundfile=True,
             use_autocast=True,
-            chunk_duration=60,
             mdxc_params=mdxc_params,
         )
         sep2.load_model(model_filename=karaoke_model)
@@ -573,9 +576,9 @@ class Roformer4StemSeparator(SeparatorPlugin):
             output_dir=str(ctx.job_dir),
             model_file_dir=str(SEPARATOR_MODEL_DIR),
             output_format="WAV",
-            normalization_threshold=0.9,
+            normalization_threshold=1.0,
+            use_soundfile=True,
             use_autocast=True,
-            chunk_duration=60,
             mdxc_params=mdxc_params,
         )
         sep3.load_model(model_filename=dereverb_model)
@@ -621,9 +624,9 @@ class Roformer4StemSeparator(SeparatorPlugin):
                 output_dir=str(ctx.job_dir),
                 model_file_dir=str(SEPARATOR_MODEL_DIR),
                 output_format="WAV",
-                normalization_threshold=0.9,
+                normalization_threshold=1.0,
+                use_soundfile=True,
                 use_autocast=True,
-                chunk_duration=60,
                 mdxc_params=mdxc_params,
             )
             sep_db.load_model(model_filename=debleed_model)
@@ -646,9 +649,9 @@ class Roformer4StemSeparator(SeparatorPlugin):
                 output_dir=str(ctx.job_dir),
                 model_file_dir=str(SEPARATOR_MODEL_DIR),
                 output_format="WAV",
-                normalization_threshold=0.9,
+                normalization_threshold=1.0,
+                use_soundfile=True,
                 use_autocast=True,
-                chunk_duration=60,
                 mdxc_params=mdxc_params,
             )
             sep_asp.load_model(model_filename=asp_model)
