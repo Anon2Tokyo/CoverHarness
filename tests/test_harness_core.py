@@ -128,3 +128,101 @@ def test_acoustic_profiler_wide_range_pitch_headroom(tmp_path: Path):
     assert pp["low_register_relief_pitch"] > pp["recommended_vocal_pitch"]
     assert pp["relief_projected_p90_hz"] <= 784.0
     assert pp["wide_range_pinched"] is True
+
+
+def test_p0_float32_headroom_and_convolution_reverb_ducking(tmp_path: Path):
+    sr = 44100
+    t = np.linspace(0.0, 2.5, int(sr * 2.5), endpoint=False, dtype=np.float32)
+    env = np.zeros_like(t)
+    env[int(0.3 * sr) : int(1.3 * sr)] = 1.25  # 超过 0dBFS 测试 32-bit float 无硬削波
+    hot = np.stack([env * np.sin(2 * np.pi * 440.0 * t), env * np.sin(2 * np.pi * 440.0 * t)], axis=1).astype(np.float32)
+    hot_wav = tmp_path / "clean_vocals.wav"
+    sf.write(str(hot_wav), hot, sr, subtype="FLOAT")
+
+    # 写入模拟 song_profile.json 以测试 BPM 自动对齐
+    (tmp_path / "song_profile.json").write_text(
+        json.dumps({"tempo_profile": {"measured": True, "tempo_bpm": 120.0, "pre_delay_1_32_ms": 62.5, "delay_1_8_ms": 250.0}}),
+        encoding="utf-8",
+    )
+    ctx = JobContext(job_dir=tmp_path, ffmpeg_bin="ffmpeg", ffprobe_bin="ffprobe")
+
+    gate_out = DSP_NODES.create("source_soft_gate").process(
+        ctx,
+        {"vocal_wav": hot_wav, "_step_idx": 1},
+        {"open_threshold": 0.01, "close_threshold": 0.005, "pre_hold_ms": 20, "post_hold_ms": 50, "fade_ms": 15},
+    )
+    y_gate, _ = sf.read(str(gate_out["vocal_wav"]), dtype="float32")
+    assert float(np.max(np.abs(y_gate))) > 1.05, "32-bit float 中间态不应被硬削波到 0.99"
+
+    rev_noduck = DSP_NODES.create("studio_reverb_send").process(
+        ctx,
+        {"vocal_wav": hot_wav, "_step_idx": 2},
+        {"engine": "convolution", "ir_preset": "vocal_plate", "wet_level": 0.35, "pre_delay_ms": "auto_bpm_1_32", "duck_enabled": False},
+    )
+    rev_duck = DSP_NODES.create("studio_reverb_send").process(
+        ctx,
+        {"vocal_wav": hot_wav, "_step_idx": 3},
+        {"engine": "convolution", "ir_preset": "vocal_plate", "wet_level": 0.35, "pre_delay_ms": "auto_bpm_1_32", "duck_enabled": True, "duck_depth_db": 4.0},
+    )
+    y_nd, _ = sf.read(str(rev_noduck["vocal_wav"]), dtype="float32")
+    y_dk, _ = sf.read(str(rev_duck["vocal_wav"]), dtype="float32")
+    # 发声段内，duck 版本的湿声叠加量应低于非 duck 版本
+    wet_nd_active = float(np.sqrt(np.mean((y_nd[int(0.5 * sr) : int(1.1 * sr)] - hot[int(0.5 * sr) : int(1.1 * sr)]) ** 2)))
+    wet_dk_active = float(np.sqrt(np.mean((y_dk[int(0.5 * sr) : int(1.1 * sr)] - hot[int(0.5 * sr) : int(1.1 * sr)]) ** 2)))
+    assert wet_dk_active < wet_nd_active * 0.85
+
+    dly = DSP_NODES.create("stereo_delay_send").process(
+        ctx,
+        {"vocal_wav": hot_wav, "_step_idx": 4},
+        {"delay_ms": "auto_bpm_1_8", "feedback": 0.2, "wet_level": 0.15, "duck_enabled": True, "duck_depth_db": 3.0},
+    )
+    assert Path(dly["vocal_wav"]).is_file()
+
+
+def test_p0_ms_sidechain_glue_and_profiler_metrics(tmp_path: Path):
+    from coverharness.env import resolve_ffmpeg
+
+    ffmpeg_bin, ffprobe_bin = resolve_ffmpeg()
+    sr = 44100
+    t = np.linspace(0.0, 2.0, int(sr * 2.0), endpoint=False, dtype=np.float32)
+    voc = np.zeros_like(t)
+    voc[int(0.4 * sr) : int(1.4 * sr)] = 0.35 * np.sin(2 * np.pi * 600.0 * t[int(0.4 * sr) : int(1.4 * sr)])
+    voc_st = np.stack([voc, voc], axis=1)
+
+    # 宽立体声伴奏：Mid=1000Hz, Side=1500Hz
+    mid_sig = 0.25 * np.sin(2 * np.pi * 1000.0 * t)
+    side_sig = 0.25 * np.sin(2 * np.pi * 1500.0 * t)
+    inst_st = np.stack([mid_sig + side_sig, mid_sig - side_sig], axis=1).astype(np.float32)
+
+    voc_wav = tmp_path / "clean_vocals.wav"
+    inst_wav = tmp_path / "instrumental_base.wav"
+    rev_wav = tmp_path / "reverb_tail.wav"
+    sf.write(str(voc_wav), voc_st, sr, subtype="FLOAT")
+    sf.write(str(inst_wav), inst_st, sr, subtype="FLOAT")
+    sf.write(str(rev_wav), voc_st * 0.2, sr, subtype="FLOAT")
+
+    ctx = JobContext(job_dir=tmp_path, ffmpeg_bin=ffmpeg_bin, ffprobe_bin=ffprobe_bin)
+    prof = ANALYZERS.create("acoustic_profiler").analyze(ctx)
+    assert prof["stereo_profile"]["measured"] is True
+    assert prof["stereo_profile"]["recommended_sidechain_mode"] == "ms_mid"
+    assert prof["reverb_profile"]["recommended_ir_preset"] in ("intimate_room", "vocal_plate", "warm_chamber", "studio_hall")
+    assert "estimated_rt60_sec" in prof["reverb_profile"]
+
+    mix_state = DSP_NODES.create("sidechain_mix").process(
+        ctx,
+        {"vocal_wav": voc_wav, "inst_wav": inst_wav},
+        {"vocal_gain_db": 0.0, "inst_gain_db": 0.0, "sidechain_enabled": True, "sidechain_mode": "ms_mid", "sidechain_ratio": 2.5},
+    )
+    pre_wav = Path(mix_state["pre_master_wav"])
+    assert pre_wav.is_file()
+    y_mix, _ = sf.read(str(pre_wav), dtype="float32")
+    side_out = 0.5 * (y_mix[:, 0] - y_mix[:, 1])
+    assert float(np.sqrt(np.mean(side_out ** 2))) > 0.05, "M/S 侧链应完整保留伴奏 Side 声道能量"
+
+    out_mp3 = tmp_path / "out_p0.mp3"
+    m_state = DSP_NODES.create("two_pass_loudnorm").process(
+        ctx,
+        {**mix_state, "output_mp3": out_mp3},
+        {"target_lufs": -14.0, "target_tp": -1.0, "glue_comp_enabled": True, "glue_ratio": 1.6, "export_flac": False},
+    )
+    assert Path(m_state["output_mp3"]).is_file() and Path(m_state["output_mp3"]).stat().st_size > 1000

@@ -46,15 +46,42 @@ class InstPitchShiftNode(DspNodePlugin):
             shifted = shifted[:orig_len]
         elif shifted.shape[0] < orig_len:
             shifted = np.vstack([shifted, np.zeros((orig_len - shifted.shape[0], shifted.shape[1]), dtype=np.float32)])
-        sf.write(str(shifted_wav), np.clip(shifted, -0.99, 0.99), sr, subtype="PCM_24")
+        sf.write(str(shifted_wav), shifted.astype(np.float32), sr, subtype="FLOAT")
         return {**inputs, "inst_wav": shifted_wav}
+
+
+def _resolve_sidechain_mode(ctx: JobContext, inst_wav: Path, requested: str) -> str:
+    mode = requested.lower().strip()
+    if mode in ("ms_mid", "stereo"):
+        return mode
+    if ctx.song_profile_path.is_file():
+        try:
+            prof = json.loads(ctx.song_profile_path.read_text(encoding="utf-8"))
+            rec = (prof.get("stereo_profile") or {}).get("recommended_sidechain_mode")
+            if rec in ("ms_mid", "stereo"):
+                return rec
+        except Exception:
+            pass
+    try:
+        import numpy as np
+        import soundfile as sf
+
+        y, _ = sf.read(str(inst_wav), dtype="float32")
+        if y.ndim == 2 and y.shape[1] >= 2:
+            mid_rms = float(np.sqrt(np.mean((0.5 * (y[:, 0] + y[:, 1])) ** 2))) + 1e-9
+            side_rms = float(np.sqrt(np.mean((0.5 * (y[:, 0] - y[:, 1])) ** 2))) + 1e-9
+            if side_rms / mid_rms > 0.25:
+                return "ms_mid"
+    except Exception:
+        pass
+    return "stereo"
 
 
 @DSP_NODES.register("sidechain_mix")
 class SidechainMixNode(DspNodePlugin):
-    """三频分频 + 可控中频段侧链闪避 + 可选立体声和声铺底（兼容 FFmpeg 4.3.2 dbl/fltp）"""
+    """三频分频 + 自适应 M/S 中侧闪避 + 可选立体声和声铺底（兼容 FFmpeg 4.3.2 dbl/fltp）"""
 
-    description = "三频分频中频侧链闪避混音与可选和声铺底 (FFmpeg 4.3.2 兼容)"
+    description = "三频分频自适应 M/S 中置侧链闪避混音与可选和声铺底 (FFmpeg 4.3.2 兼容)"
 
     def process(self, ctx: JobContext, inputs: Dict[str, Any], params: Dict[str, Any]) -> Dict[str, Any]:
         vocal_wav = Path(inputs["vocal_wav"])
@@ -66,6 +93,7 @@ class SidechainMixNode(DspNodePlugin):
         i_gain = float(params.get("inst_gain_db", -0.5))
         h_gain = float(params.get("harmony_gain_db", -8.0))
         sc_enabled = bool(params.get("sidechain_enabled", True))
+        sc_mode = _resolve_sidechain_mode(ctx, inst_wav, str(params.get("sidechain_mode", "auto")))
         sc_th = float(params.get("sidechain_threshold", 0.04))
         sc_ratio = float(params.get("sidechain_ratio", 1.8))
         sc_atk = float(params.get("sidechain_attack_ms", 18.0))
@@ -73,7 +101,30 @@ class SidechainMixNode(DspNodePlugin):
 
         use_harmony = harmony_wav is not None and Path(harmony_wav).is_file() and Path(harmony_wav).stat().st_size > 10000
 
-        if sc_enabled:
+        if sc_enabled and sc_mode == "ms_mid":
+            voc_head = (
+                f"[0:a]aresample=44100,aformat=sample_fmts=fltp:channel_layouts=stereo,"
+                f"volume={v_gain:.2f}dB,asplit=2[voc_mix][voc_sc_st];"
+                f"[voc_sc_st]pan=mono|c0=0.5*c0+0.5*c1,aformat=sample_fmts=dbl:channel_layouts=mono[voc_sc_m];"
+            )
+            inst_chain = (
+                f"[1:a]aresample=44100,aformat=sample_fmts=fltp:channel_layouts=stereo,"
+                f"volume={i_gain:.2f}dB,asplit=2[inst_for_m][inst_for_s];"
+                f"[inst_for_m]pan=mono|c0=0.5*c0+0.5*c1,aformat=sample_fmts=fltp:channel_layouts=mono,"
+                f"acrossover=split=450 4500[im_low][im_mid][im_high];"
+                f"[inst_for_s]pan=mono|c0=0.5*c0-0.5*c1,aformat=sample_fmts=fltp:channel_layouts=mono[inst_side];"
+                f"[im_mid]aformat=sample_fmts=dbl:channel_layouts=mono[im_mid_f];"
+                f"[im_mid_f][voc_sc_m]sidechaincompress=threshold={sc_th}:ratio={sc_ratio:.2f}:"
+                f"attack={sc_atk:.1f}:release={sc_rel:.1f}:knee=4,"
+                f"aformat=sample_fmts=fltp:channel_layouts=mono[im_mid_duck];"
+                f"[im_low]aformat=sample_fmts=fltp:channel_layouts=mono[im_low_f];"
+                f"[im_high]aformat=sample_fmts=fltp:channel_layouts=mono[im_high_f];"
+                f"[im_low_f][im_mid_duck][im_high_f]amix=inputs=3:duration=longest,volume=3.0,"
+                f"aformat=sample_fmts=fltp:channel_layouts=mono[inst_mid_pocket];"
+                f"[inst_mid_pocket][inst_side]amerge=inputs=2,"
+                f"pan=stereo|c0=c0+c1|c1=c0-c1,aformat=sample_fmts=fltp:channel_layouts=stereo[inst_pocket];"
+            )
+        elif sc_enabled:
             inst_chain = (
                 f"[1:a]aresample=44100,aformat=sample_fmts=fltp:channel_layouts=stereo,"
                 f"volume={i_gain:.2f}dB,acrossover=split=450 4500[inst_low][inst_mid][inst_high];"
@@ -144,7 +195,7 @@ class SidechainMixNode(DspNodePlugin):
         )
         print(
             f"[*] [DSP: sidechain_mix] vocal={v_gain:+.1f}dB | inst={i_gain:+.1f}dB | "
-            f"sidechain={sc_enabled} (ratio={sc_ratio}) | harmony={use_harmony}"
+            f"sidechain={sc_enabled} ({sc_mode}, ratio={sc_ratio}) | harmony={use_harmony}"
         )
         return {**inputs, "pre_master_wav": raw_mix_wav}
 
@@ -164,6 +215,18 @@ class TwoPassLoudnormNode(DspNodePlugin):
         target_tp = float(params.get("target_tp", -1.0))
         target_lra = float(params.get("target_lra", 9.0))
         export_flac = bool(params.get("export_flac", True))
+        glue_enabled = bool(params.get("glue_comp_enabled", False))
+        glue_prefix = ""
+        if glue_enabled:
+            g_th = float(params.get("glue_threshold_db", -14.0))
+            g_ratio = float(params.get("glue_ratio", 1.6))
+            g_atk = float(params.get("glue_attack_ms", 25.0))
+            g_rel = float(params.get("glue_release_ms", 180.0))
+            g_mk = max(0.0, float(params.get("glue_makeup_db", 0.5)))
+            glue_prefix = (
+                f"acompressor=threshold={g_th:.1f}dB:ratio={g_ratio:.2f}:"
+                f"attack={g_atk:.1f}:release={g_rel:.1f}:makeup={g_mk:.2f}dB:knee=4,"
+            )
 
         res = subprocess.run(
             [
@@ -172,7 +235,7 @@ class TwoPassLoudnormNode(DspNodePlugin):
                 "-i",
                 str(raw_mix_wav),
                 "-af",
-                f"loudnorm=I={target_i}:TP={target_tp}:LRA={target_lra}:print_format=json",
+                f"{glue_prefix}loudnorm=I={target_i}:TP={target_tp}:LRA={target_lra}:print_format=json",
                 "-f",
                 "null",
                 "-",
@@ -187,17 +250,18 @@ class TwoPassLoudnormNode(DspNodePlugin):
         if m:
             st = json.loads(m.group(0))
             ln_filter = (
-                f"loudnorm=I={target_i}:TP={target_tp}:LRA={target_lra}:"
+                f"{glue_prefix}loudnorm=I={target_i}:TP={target_tp}:LRA={target_lra}:"
                 f"measured_I={st['input_i']}:measured_TP={st['input_tp']}:"
                 f"measured_LRA={st['input_lra']}:measured_thresh={st['input_thresh']}:"
                 f"offset={st['target_offset']}:linear=true"
             )
+            glue_str = f" | glue=on(ratio={params.get('glue_ratio', 1.6)})" if glue_enabled else ""
             print(
                 f"[*] [DSP: two_pass_loudnorm] input_I={st['input_i']} LUFS -> "
-                f"target={target_i} LUFS / {target_tp} dBTP"
+                f"target={target_i} LUFS / {target_tp} dBTP{glue_str}"
             )
         else:
-            ln_filter = f"loudnorm=I={target_i}:TP={target_tp}:LRA={target_lra}"
+            ln_filter = f"{glue_prefix}loudnorm=I={target_i}:TP={target_tp}:LRA={target_lra}"
 
         subprocess.run(
             [

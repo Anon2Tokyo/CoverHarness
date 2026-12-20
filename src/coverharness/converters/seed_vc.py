@@ -242,7 +242,7 @@ def _apply_envelope_and_gate(
         np.arange(len(conv), dtype=np.float32) / csr, t_conv, (gain_env * gate).astype(np.float32)
     ).astype(np.float32)
     gated = conv * (total_gain[:, None] if conv.ndim > 1 else total_gain)
-    sf.write(str(converted_wav), gated, csr, subtype="PCM_16")
+    sf.write(str(converted_wav), gated.astype(np.float32), csr, subtype="FLOAT")
     return converted_wav
 
 
@@ -428,7 +428,7 @@ class SeedVcConverter(ConverterPlugin):
         if canvas is None:
             shutil.copy2(source_wav, output_wav)
         else:
-            sf.write(str(output_wav), np.clip(canvas, -0.99, 0.99), out_sr, subtype="PCM_16")
+            sf.write(str(output_wav), canvas.astype(np.float32), out_sr, subtype="FLOAT")
 
         print(f"[✓] seed_vc 分段转换完成 -> {output_wav.name} | 耗时: {time.perf_counter() - t0:.2f}s")
         return output_wav

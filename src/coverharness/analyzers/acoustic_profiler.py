@@ -282,8 +282,10 @@ class AcousticProfilerAnalyzer(AnalyzerPlugin):
             "wide_range_pinched": wide_range_pinched,
         }
 
-        # 2. 段落结构与稀疏/满编对比
+        # 2. 段落结构、立体声宽度 (M/S) 与 BPM 节拍测算
         structure: Dict[str, Any] = {}
+        stereo_profile: Dict[str, Any] = {"measured": False, "recommended_sidechain_mode": "stereo"}
+        tempo_profile: Dict[str, Any] = {"measured": False}
         if inst_path.is_file():
             inst_y, isr = sf.read(str(inst_path), dtype="float32")
             inst_m = _to_mono(inst_y)
@@ -291,26 +293,106 @@ class AcousticProfilerAnalyzer(AnalyzerPlugin):
                 inst_m = librosa.resample(inst_m, orig_sr=isr, target_sr=sr)
             structure = _segment_song_structure(voc_m, inst_m, sr)
 
-        # 3. 原曲混响浓度分析 (reverb_tail vs clean_vocals)
+            # M/S 立体声宽度测算（决定侧链应采用 ms_mid 还是 stereo）
+            if inst_y.ndim == 2 and inst_y.shape[1] >= 2:
+                mid = 0.5 * (inst_y[:, 0] + inst_y[:, 1])
+                side = 0.5 * (inst_y[:, 0] - inst_y[:, 1])
+                mid_rms = float(np.sqrt(np.mean(mid ** 2)))
+                side_rms = float(np.sqrt(np.mean(side ** 2)))
+                ms_ratio_db = round(_db(side_rms) - _db(mid_rms), 2)
+                stereo_profile = {
+                    "measured": True,
+                    "inst_mid_rms_db": round(_db(mid_rms), 2),
+                    "inst_side_rms_db": round(_db(side_rms), 2),
+                    "inst_ms_ratio_db": ms_ratio_db,
+                    "recommended_sidechain_mode": "ms_mid" if ms_ratio_db > -12.0 else "stereo",
+                }
+
+            # BPM 节拍测算（用于 Pre-Delay 与 Delay 音符时值对齐）
+            try:
+                inst_22k = librosa.resample(inst_m, orig_sr=sr, target_sr=22050) if sr != 22050 else inst_m
+                tempo_est, _ = librosa.beat.beat_track(y=inst_22k, sr=22050)
+                bpm = float(np.atleast_1d(tempo_est)[0])
+                if 45.0 <= bpm <= 220.0:
+                    beat_ms = 60000.0 / bpm
+                    tempo_profile = {
+                        "measured": True,
+                        "tempo_bpm": round(bpm, 1),
+                        "beat_ms": round(beat_ms, 1),
+                        "delay_1_4_ms": round(beat_ms, 1),
+                        "delay_1_8_ms": round(beat_ms / 2.0, 1),
+                        "delay_1_8d_ms": round(beat_ms * 0.75, 1),
+                        "pre_delay_1_16_ms": round(beat_ms / 4.0, 1),
+                        "pre_delay_1_32_ms": round(beat_ms / 8.0, 1),
+                    }
+            except Exception:
+                pass
+
+        # 3. 原曲混响浓度、衰减时长 (RT60) 与明暗度分析 (reverb_tail vs clean_vocals)
         reverb_profile: Dict[str, Any] = {"measured": False}
         if ctx.reverb_tail_wav.is_file():
-            rev_y, _ = sf.read(str(ctx.reverb_tail_wav), dtype="float32")
+            rev_y, rsr = sf.read(str(ctx.reverb_tail_wav), dtype="float32")
             rev_m = _to_mono(rev_y)
             v_rms = float(np.sqrt(np.mean(voc_m ** 2)))
             r_rms = float(np.sqrt(np.mean(rev_m ** 2)))
             ratio_db = round(_db(r_rms) - _db(v_rms), 2)
             if ratio_db >= -10.5:
                 style = "lush_ballad"
+                rec_ir = "studio_hall"
             elif ratio_db >= -15.5:
                 style = "medium_studio"
+                rec_ir = "vocal_plate"
             else:
                 style = "dry_intimate"
+                rec_ir = "intimate_room"
+
+            # 估算混响高频明暗度 (2.5-8kHz vs 250-1000Hz)
+            rev_spec = _band_energies_db(rev_m, rsr)
+            tilt_db = round(
+                rev_spec.get("presence_harsh_2500_6500_rel_db", -8.0)
+                - rev_spec.get("warmth_150_350_rel_db", -8.0),
+                2,
+            )
+            if tilt_db >= 2.0:
+                brightness = "bright"
+            elif tilt_db <= -3.5:
+                brightness = "dark"
+                if style == "medium_studio":
+                    rec_ir = "warm_chamber"
+            else:
+                brightness = "neutral"
+
+            # 基于原唱句尾衰减段估算混响 RT60
+            rt60_est = 1.35 if style == "medium_studio" else (2.1 if style == "lush_ballad" else 0.7)
+            try:
+                hop_r = max(1, int(rsr * 0.02))
+                n_r = min(len(voc_m), len(rev_m)) // hop_r
+                if n_r > 25:
+                    v_env = np.sqrt(np.mean(voc_m[: n_r * hop_r].reshape(n_r, hop_r) ** 2, axis=1))
+                    r_env = np.sqrt(np.mean(rev_m[: n_r * hop_r].reshape(n_r, hop_r) ** 2, axis=1))
+                    v_th = max(float(np.percentile(v_env, 85)) * 0.12, 0.01)
+                    decays = []
+                    for i in range(2, n_r - 12):
+                        if v_env[i - 1] >= v_th and np.all(v_env[i : i + 10] < v_th * 0.5) and r_env[i] > 0.004:
+                            seg_db = 20.0 * np.log10(r_env[i : i + 10] + 1e-9)
+                            slope = float(np.polyfit(np.arange(10) * 0.02, seg_db, 1)[0])
+                            if slope < -5.0:
+                                decays.append(float(np.clip(-60.0 / slope, 0.35, 3.8)))
+                    if decays:
+                        rt60_est = round(float(np.median(decays)), 2)
+            except Exception:
+                pass
+
             reverb_profile = {
                 "measured": True,
                 "clean_vocal_rms_db": round(_db(v_rms), 2),
                 "reverb_tail_rms_db": round(_db(r_rms), 2),
                 "reverb_to_dry_db": ratio_db,
+                "estimated_rt60_sec": rt60_est,
+                "reverb_tilt_db": tilt_db,
+                "reverb_brightness": brightness,
                 "inferred_space_style": style,
+                "recommended_ir_preset": rec_ir,
             }
 
         # 4. 原唱干声 4 频段频谱轮廓
@@ -329,6 +411,8 @@ class AcousticProfilerAnalyzer(AnalyzerPlugin):
         return {
             "pitch_profile": pitch_profile,
             "structure": structure,
+            "tempo_profile": tempo_profile,
+            "stereo_profile": stereo_profile,
             "reverb_profile": reverb_profile,
             "spectral_profile": spectral_profile,
             "harmony_profile": harmony_profile,

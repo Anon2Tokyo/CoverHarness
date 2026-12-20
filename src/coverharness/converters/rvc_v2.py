@@ -184,6 +184,6 @@ class RvcV2Converter(ConverterPlugin):
             result[s0:s1] = result[s0:s1] * (1.0 - m) + seg * m
 
         out_arr = result[:, 0] if result.shape[1] == 1 else result
-        sf.write(str(output_wav), np.clip(out_arr, -0.99, 0.99), out_sr, subtype="PCM_16")
+        sf.write(str(output_wav), out_arr.astype(np.float32), out_sr, subtype="FLOAT")
         print(f"[✓] rvc_v2 分段切片转换完成 -> {output_wav.name} | 耗时: {time.perf_counter() - t0:.2f}s")
         return output_wav

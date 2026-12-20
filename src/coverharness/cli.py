@@ -314,7 +314,7 @@ def _crossfade_vocal_sections(
         m = mask[:, None]
         res[s0:s1] = res[s0:s1] * (1.0 - m) + loaded[st][s0:s1] * m
 
-    sf.write(str(out_wav), np.clip(res, -0.99, 0.99), sr, subtype="FLOAT")
+    sf.write(str(out_wav), res.astype(np.float32), sr, subtype="FLOAT")
     return out_wav
 
 

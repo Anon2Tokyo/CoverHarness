@@ -111,6 +111,6 @@ class HybridRouterConverter(ConverterPlugin):
                     seg[-f_len:] *= ramp[::-1]
             canvas[s0:s1] += seg
 
-        sf.write(str(output_wav), np.clip(canvas, -0.99, 0.99), target_sr, subtype="PCM_16")
+        sf.write(str(output_wav), canvas.astype(np.float32), target_sr, subtype="FLOAT")
         print(f"[✓] hybrid_router 混合拼接完成 -> {output_wav.name} | 耗时: {time.perf_counter() - t0:.2f}s")
         return output_wav

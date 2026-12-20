@@ -4,6 +4,7 @@
 coverharness/dsp/vocal_nodes.py - 人声声明式 DSP 节点插件（零硬编码）
 """
 
+import json
 import shutil
 import subprocess
 from pathlib import Path
@@ -11,6 +12,72 @@ from typing import Any, Dict
 
 from ..interfaces import DspNodePlugin, JobContext
 from ..registry import DSP_NODES
+from .ir_bank import load_or_synthesize_ir
+
+
+def _resolve_bpm_ms(ctx: JobContext, val: Any, default_ms: float) -> float:
+    """支持数值毫秒或 BPM 音符标记 ('auto_bpm_1_4' / 'auto_bpm_1_8' / 'auto_bpm_1_8d' / 'auto_bpm_1_16' / 'auto_bpm_1_32')。"""
+    if isinstance(val, (int, float)):
+        return float(val)
+    if not isinstance(val, str) or not val.startswith("auto_bpm_"):
+        return default_ms
+    key_map = {
+        "auto_bpm_1_4": "delay_1_4_ms",
+        "auto_bpm_1_8": "delay_1_8_ms",
+        "auto_bpm_1_8d": "delay_1_8d_ms",
+        "auto_bpm_1_16": "pre_delay_1_16_ms",
+        "auto_bpm_1_32": "pre_delay_1_32_ms",
+    }
+    target_key = key_map.get(val)
+    if target_key and ctx.song_profile_path.is_file():
+        try:
+            prof = json.loads(ctx.song_profile_path.read_text(encoding="utf-8"))
+            tp = prof.get("tempo_profile") or {}
+            if tp.get("measured") and target_key in tp:
+                return float(tp[target_key])
+        except Exception:
+            pass
+    return default_ms
+
+
+def _apply_wet_ducking(
+    dry_ch_first,
+    wet_ch_first,
+    sr: int,
+    duck_depth_db: float = 2.5,
+    attack_ms: float = 15.0,
+    release_ms: float = 220.0,
+):
+    """以干声包络侧链柔和闪避湿声（发声时压低湿声保清晰度，句尾停顿瞬间空间尾音浮出）。"""
+    import numpy as np
+
+    depth_db = max(0.0, min(float(duck_depth_db), 6.0))
+    if depth_db <= 0.05:
+        return wet_ch_first
+
+    dry_m = dry_ch_first.mean(axis=0) if dry_ch_first.ndim > 1 else dry_ch_first
+    hop = max(1, int(round(sr * 0.01)))
+    n_frames = max(1, len(dry_m) // hop)
+    rms = np.sqrt(np.mean(dry_m[: n_frames * hop].reshape(n_frames, hop) ** 2, axis=1) + 1e-12)
+    th = max(float(np.percentile(rms, 85)) * 0.12, 0.01)
+    ceiling = max(float(np.percentile(rms, 90)), th * 2.0)
+
+    # 归一化干声活跃度到 [0, 1]，再施加非对称 Attack / Release 平滑包络
+    act = np.clip((rms - th) / max(ceiling - th, 1e-6), 0.0, 1.0).astype(np.float32)
+    a_coef = float(np.exp(-10.0 / max(attack_ms, 1.0)))
+    r_coef = float(np.exp(-10.0 / max(release_ms, 10.0)))
+    env = np.zeros_like(act)
+    cur = 0.0
+    for i in range(n_frames):
+        x = float(act[i])
+        coef = a_coef if x > cur else r_coef
+        cur = coef * cur + (1.0 - coef) * x
+        env[i] = cur
+
+    gain_f = (10.0 ** (-depth_db * env / 20.0)).astype(np.float32)
+    t_f = (np.arange(n_frames, dtype=np.float32) + 0.5) * hop
+    gain_s = np.interp(np.arange(wet_ch_first.shape[1], dtype=np.float32), t_f, gain_f).astype(np.float32)
+    return wet_ch_first * gain_s[None, :]
 
 
 @DSP_NODES.register("source_soft_gate")
@@ -76,7 +143,7 @@ class SourceSoftGateNode(DspNodePlugin):
         gate = uniform_filter1d(gate, size=fade_f * 2 + 1)
         g_samples = np.interp(np.arange(len(conv), dtype=np.float32) / csr, t_conv, gate).astype(np.float32)
         out = conv * (g_samples[:, None] if conv.ndim > 1 else g_samples)
-        sf.write(str(out_wav), np.clip(out, -0.99, 0.99), csr, subtype="FLOAT")
+        sf.write(str(out_wav), out.astype(np.float32), csr, subtype="FLOAT")
         print(
             f"[*] [DSP: source_soft_gate] open/close={open_th}/{close_th} | "
             f"pre/post={pre_ms:.0f}/{post_ms:.0f}ms"
@@ -137,7 +204,7 @@ class VocalRiderNode(DspNodePlugin):
         frame_centers = np.clip(centers.astype(np.float64), 0.0, float(n_samples - 1))
         gain_lin = 10.0 ** (np.interp(sample_idx, frame_centers, smooth_db) / 20.0)
 
-        out = np.clip(audio_2d * gain_lin[:, None].astype(np.float32), -0.99, 0.99)
+        out = (audio_2d * gain_lin[:, None]).astype(np.float32)
         sf.write(str(out_wav), out, sr, subtype="FLOAT")
         print(
             f"[*] [DSP: vocal_rider] target={target_rms_db}dB | "
@@ -230,13 +297,14 @@ class VocalEqDynamicsNode(DspNodePlugin):
 
 @DSP_NODES.register("studio_reverb_send")
 class StudioReverbSendNode(DspNodePlugin):
-    """Abbey Road 并联大厅混响 Aux Send（全参数可控：房型/阻尼/声宽/湿声/预延迟/高低切）"""
+    """Abbey Road 并联空间混响 Aux Send（支持卷积 IR / 算法混响、BPM 预延迟对齐与人声侧链 Ducking）"""
 
-    description = "Abbey Road 并联算法混响发送 (pedalboard.Reverb + Pre-Delay + HPF/LPF)"
+    description = "并联空间混响发送 (卷积 IR / pedalboard.Reverb + BPM Pre-Delay + HPF/LPF + 侧链 Ducking)"
 
     def process(self, ctx: JobContext, inputs: Dict[str, Any], params: Dict[str, Any]) -> Dict[str, Any]:
         import numpy as np
         import soundfile as sf
+        from scipy.signal import butter, fftconvolve, sosfilt
 
         in_wav = Path(inputs["vocal_wav"])
         out_wav = ctx.job_dir / f"dsp_{inputs.get('_step_idx', 0):02d}_reverb.wav"
@@ -246,28 +314,56 @@ class StudioReverbSendNode(DspNodePlugin):
             shutil.copy2(in_wav, out_wav)
             return {**inputs, "vocal_wav": out_wav}
 
-        from pedalboard import HighpassFilter, LowpassFilter, Pedalboard, Reverb
-
-        room_size = float(params.get("room_size", 0.62))
-        damping = float(params.get("damping", 0.65))
-        width = float(params.get("width", 0.88))
-        pre_delay_ms = float(params.get("pre_delay_ms", 30.0))
+        engine = str(params.get("engine", "convolution" if (params.get("ir_preset") or params.get("ir_path")) else "algorithmic")).lower()
+        pre_delay_ms = _resolve_bpm_ms(ctx, params.get("pre_delay_ms", 30.0), default_ms=30.0)
         hp_hz = float(params.get("hp_hz", 220.0))
         lp_hz = float(params.get("lp_hz", 5500.0))
+        duck_enabled = bool(params.get("duck_enabled", False))
+        duck_depth_db = float(params.get("duck_depth_db", 2.5))
+        duck_atk_ms = float(params.get("duck_attack_ms", 15.0))
+        duck_rel_ms = float(params.get("duck_release_ms", 220.0))
 
         audio, sr = sf.read(str(in_wav), dtype="float32")
         if audio.ndim == 1:
             audio = np.stack([audio, audio], axis=1)
         ch_first = np.ascontiguousarray(audio.T, dtype=np.float32)
 
-        board = Pedalboard(
-            [
-                HighpassFilter(cutoff_frequency_hz=hp_hz),
-                LowpassFilter(cutoff_frequency_hz=lp_hz),
-                Reverb(room_size=room_size, damping=damping, wet_level=1.0, dry_level=0.0, width=width),
-            ]
-        )
-        wet = board(ch_first, sr)
+        if engine == "convolution":
+            ir_preset = str(params.get("ir_preset", "vocal_plate"))
+            ir_path = params.get("ir_path")
+            rt60_ov = params.get("rt60_sec")
+            ir, ir_tag = load_or_synthesize_ir(
+                ir_preset=ir_preset,
+                ir_path=ir_path,
+                sr=sr,
+                rt60_override=float(rt60_ov) if rt60_ov is not None else None,
+            )
+            # 对输入到混响总线的干声做 Abbey Road 高低切后再与立体声 IR 卷积
+            nyq = sr * 0.5
+            send_sig = ch_first.copy()
+            if 20.0 < hp_hz < nyq * 0.5:
+                send_sig = sosfilt(butter(2, hp_hz / nyq, btype="high", output="sos"), send_sig, axis=1).astype(np.float32)
+            if hp_hz < lp_hz < nyq * 0.95:
+                send_sig = sosfilt(butter(2, lp_hz / nyq, btype="low", output="sos"), send_sig, axis=1).astype(np.float32)
+            wet_l = fftconvolve(send_sig[0], ir[:, 0], mode="full")[: send_sig.shape[1]]
+            wet_r = fftconvolve(send_sig[1], ir[:, 1], mode="full")[: send_sig.shape[1]]
+            wet = np.stack([wet_l, wet_r], axis=0).astype(np.float32)
+            mode_info = f"conv({ir_tag})"
+        else:
+            from pedalboard import HighpassFilter, LowpassFilter, Pedalboard, Reverb
+
+            room_size = float(params.get("room_size", 0.62))
+            damping = float(params.get("damping", 0.65))
+            width = float(params.get("width", 0.88))
+            board = Pedalboard(
+                [
+                    HighpassFilter(cutoff_frequency_hz=hp_hz),
+                    LowpassFilter(cutoff_frequency_hz=lp_hz),
+                    Reverb(room_size=room_size, damping=damping, wet_level=1.0, dry_level=0.0, width=width),
+                ]
+            )
+            wet = board(ch_first, sr)
+            mode_info = f"algo(room={room_size:.2f},damp={damping:.2f})"
 
         delay_samples = max(0, int(round(sr * pre_delay_ms / 1000.0)))
         if 0 < delay_samples < wet.shape[1]:
@@ -276,11 +372,22 @@ class StudioReverbSendNode(DspNodePlugin):
         else:
             wet_delayed = wet
 
-        mixed = np.clip((ch_first + wet_delayed * wet_level).T, -0.99, 0.99)
+        if duck_enabled:
+            wet_delayed = _apply_wet_ducking(
+                ch_first,
+                wet_delayed,
+                sr=sr,
+                duck_depth_db=duck_depth_db,
+                attack_ms=duck_atk_ms,
+                release_ms=duck_rel_ms,
+            )
+
+        mixed = (ch_first + wet_delayed * wet_level).T.astype(np.float32)
         sf.write(str(out_wav), mixed, sr, subtype="FLOAT")
+        duck_str = f" | duck=-{duck_depth_db:.1f}dB" if duck_enabled else ""
         print(
-            f"[*] [DSP: studio_reverb_send] room={room_size:.2f} | damp={damping:.2f} | "
-            f"wet={wet_level:.2f} | predelay={pre_delay_ms:.0f}ms | {hp_hz:.0f}-{lp_hz:.0f}Hz"
+            f"[*] [DSP: studio_reverb_send] {mode_info} | wet={wet_level:.2f} | "
+            f"predelay={pre_delay_ms:.0f}ms | {hp_hz:.0f}-{lp_hz:.0f}Hz{duck_str}"
         )
         return {**inputs, "vocal_wav": out_wav}
 
@@ -327,7 +434,7 @@ class TubeWarmthNode(DspNodePlugin):
         sat_rms = float(np.sqrt(np.mean(sat ** 2))) + 1e-9
         sat = sat * (dry_rms / sat_rms)
 
-        out = np.clip(audio * (1.0 - mix) + sat * mix, -0.99, 0.99).astype(np.float32)
+        out = (audio * (1.0 - mix) + sat * mix).astype(np.float32)
         sf.write(str(out_wav), out, sr, subtype="FLOAT")
         print(f"[*] [DSP: tube_warmth] drive={drive:.2f} | bias={bias:.2f} | mix={mix:.2f} | lp={lp_hz:.0f}Hz")
         return {**inputs, "vocal_wav": out_wav}
@@ -353,10 +460,14 @@ class StereoDelaySendNode(DspNodePlugin):
 
         from pedalboard import Delay, HighpassFilter, LowpassFilter, Pedalboard
 
-        delay_ms = float(params.get("delay_ms", 240.0))
+        delay_ms = _resolve_bpm_ms(ctx, params.get("delay_ms", 240.0), default_ms=240.0)
         feedback = float(params.get("feedback", 0.18))
         hp_hz = float(params.get("hp_hz", 300.0))
         lp_hz = float(params.get("lp_hz", 3800.0))
+        duck_enabled = bool(params.get("duck_enabled", False))
+        duck_depth_db = float(params.get("duck_depth_db", 2.5))
+        duck_atk_ms = float(params.get("duck_attack_ms", 15.0))
+        duck_rel_ms = float(params.get("duck_release_ms", 220.0))
 
         audio, sr = sf.read(str(in_wav), dtype="float32")
         if audio.ndim == 1:
@@ -371,7 +482,17 @@ class StereoDelaySendNode(DspNodePlugin):
             ]
         )
         wet = board(ch_first, sr)
-        mixed = np.clip((ch_first + wet * wet_level).T, -0.99, 0.99)
+        if duck_enabled:
+            wet = _apply_wet_ducking(
+                ch_first,
+                wet,
+                sr=sr,
+                duck_depth_db=duck_depth_db,
+                attack_ms=duck_atk_ms,
+                release_ms=duck_rel_ms,
+            )
+        mixed = (ch_first + wet * wet_level).T.astype(np.float32)
         sf.write(str(out_wav), mixed, sr, subtype="FLOAT")
-        print(f"[*] [DSP: stereo_delay_send] delay={delay_ms:.0f}ms | fb={feedback:.2f} | wet={wet_level:.2f}")
+        duck_str = f" | duck=-{duck_depth_db:.1f}dB" if duck_enabled else ""
+        print(f"[*] [DSP: stereo_delay_send] delay={delay_ms:.0f}ms | fb={feedback:.2f} | wet={wet_level:.2f}{duck_str}")
         return {**inputs, "vocal_wav": out_wav}
