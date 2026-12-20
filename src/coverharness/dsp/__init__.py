@@ -6,6 +6,7 @@ from .mix_nodes import (
     TwoPassLoudnormNode,
 )
 from .vocal_nodes import (
+    BreathControllerNode,
     DynamicDeEsserNode,
     SourceSoftGateNode,
     StereoDelaySendNode,
@@ -17,6 +18,7 @@ from .vocal_nodes import (
 
 __all__ = [
     "SourceSoftGateNode",
+    "BreathControllerNode",
     "VocalRiderNode",
     "DynamicDeEsserNode",
     "VocalEqDynamicsNode",

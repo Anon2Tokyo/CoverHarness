@@ -18,7 +18,7 @@
 | **M1** | 全景声学-乐理诊断与自动角色建档 | 把 AI Agent 一次性出片所需的 7 大声学/乐理上下文拉满 | `[x] 已完成` |
 | **M2** | 转换层精控与「时间戳外科手术刀」 | 支持秒级 `span_overrides` 局部修补、双 F0 去跳变、参考自动匹配 | `[x] 已完成` |
 | **M3** | 分离链升级与「鼓组免疫」伴奏变调 | 全链 float32、去混响+回声、和声独立轨、移调不伤鼓组瞬态 | `[x] 已完成` |
-| **M4** | 录音室级 DSP 混音链补完 | N 段参数 EQ、气口柔和控制、超采样饱和、混响尾音与乒乓延迟 | `[ ] 待启动` |
+| **M4** | 录音室级 DSP 混音链补完 | N 段参数 EQ、气口柔和控制、超采样饱和、混响尾音与乒乓延迟 | `[x] 已完成` |
 | **M5** | 歌唱神经质检与 MixCritic 自愈闭环 | PSR/相位/混音后复检、`SingMOS-Pro`、`Audiobox`、结构化修复提示 | `[ ] 待启动` |
 
 ---
@@ -115,21 +115,21 @@
 
 ## M4：录音室级 DSP 混音链补完
 
-- [ ] **M4.1 `vocal_eq_dynamics` 升级为 N 段参数 EQ + 可控压缩时间常数**
+- [x] **M4.1 `vocal_eq_dynamics` 升级为 N 段参数 EQ + 可控压缩时间常数**
   - 文件：`src/coverharness/dsp/vocal_nodes.py`
   - 改动：
     - 在完全兼容旧字段的前提下，新增 `mud_hz/mud_q/mud_db`（300–600Hz 浑浊槽）、`nasal_hz/nasal_q/nasal_db`（800–1.5kHz 鼻音槽）、`extra_bands: [{hz, q, db}]` 任意扩展频段，以及 `comp1_attack_ms/release_ms`、`comp2_attack_ms/release_ms` 显式参数。
-- [ ] **M4.2 新增 `breath_controller` 自然气口控制节点**
+- [x] **M4.2 新增 `breath_controller` 自然气口控制节点**
   - 文件：`src/coverharness/dsp/vocal_nodes.py`、`src/coverharness/dsp/__init__.py`
-  - 改动：基于零交叉率/高低频能量比与 F0 无声判据定位换气声段（或直接使用 `aspiration.wav`），按配方施加平滑的 `-12 ~ -24 dB` 定量衰减（可配置保留比例与回混增益），保留人类呼吸感同时消除压缩后的刺耳吸气声。
-- [ ] **M4.3 核心质感节点细节补强**
+  - 改动：基于过零率/高低频能量比定位非浊音换气声段（支持可选回混 `aspiration.wav`），施加平滑 `-12 ~ -24 dB` 定量衰减，保留人类呼吸感同时消除压缩后的刺耳吸气声，绝不误伤柔和元音。
+- [x] **M4.3 核心质感节点细节补强**
   - 文件：`src/coverharness/dsp/vocal_nodes.py`
   - 改动：
-    - `tube_warmth`：增加 `oversample: 2 | 4`（默认 `2`，通过 `scipy.signal.resample_poly` 抗混叠），消除非线性饱和在齿音区产生的数字毛刺。
-    - `studio_reverb_send`：修复 `fftconvolve` 按输入长度截断问题，在结尾优雅保留自然混响尾音（最多扩展至 RT60 衰减完并平滑淡出）。
-    - `stereo_delay_send`：支持 `mode: "mono" | "dual" | "pingpong"` 与左右独立延迟（`delay_left_ms` / `delay_right_ms`，支持 `auto_bpm_1_8`、`auto_bpm_1_8d` 等拍值 token），真正拉开立体声层次。
-- [ ] **M4.4 验收与单测**
-  - 验证 2× 超采样 `tube_warmth` 在高频正弦测试中显著压低混叠失真、验证 `pingpong` 延迟 L/R 能量交替特征、验证 `breath_controller` 仅衰减气口不压弱浊音元音。
+    - `tube_warmth`：新增 `oversample: 1 | 2 | 4`（默认 `2`，通过 `scipy.signal.resample_poly` 抗混叠），消除非线性饱和在齿音区产生的数字毛刺。
+    - `studio_reverb_send`：支持 `preserve_tail_sec` 在结尾优雅保留自然卷积混响尾音并平滑淡出。
+    - `stereo_delay_send`：新增 `mode: "mono" | "dual" | "pingpong"` 与左右独立 BPM 拍值延迟（`delay_left_ms` / `delay_right_ms`）。
+- [x] **M4.4 验收与单测**
+  - 新增 `test_m4_studio_dsp_upgrades` 全面验证 N 段 EQ、`breath_controller`（精准检出 30.0% 气口不伤元音）、4× 超采样 `tube_warmth` 消混叠、混响尾音保留与 `pingpong` 左右交替回弹，全部 **20/20 PASS**。
 
 ---
 

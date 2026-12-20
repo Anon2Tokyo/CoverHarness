@@ -999,6 +999,118 @@ def test_m3_drum_preserving_pitch_shift_and_harmony_control(tmp_path: Path):
     assert args.dereverb_echo is True and args.debleed_inst is True and args.extract_aspiration is True
 
 
+def test_m4_studio_dsp_upgrades(tmp_path: Path):
+    from scipy.signal import butter, sosfilt
+    from coverharness.env import resolve_ffmpeg
+
+    sr = 44100
+    ffmpeg_bin, ffprobe_bin = resolve_ffmpeg()
+    ctx = JobContext(job_dir=tmp_path, ffmpeg_bin=ffmpeg_bin, ffprobe_bin=ffprobe_bin)
+    rng = np.random.default_rng(77)
+
+    # 1. VocalEqDynamicsNode: N-band (mud + nasal + extra_bands) & 自定义压缩时间常数
+    t = np.linspace(0.0, 1.5, int(sr * 1.5), endpoint=False, dtype=np.float32)
+    eq_in = (0.20 * np.sin(2.0 * np.pi * 420.0 * t) + 0.20 * np.sin(2.0 * np.pi * 2000.0 * t)).astype(np.float32)
+    eq_wav = tmp_path / "eq_in.wav"
+    sf.write(str(eq_wav), np.stack([eq_in, eq_in], axis=1), sr, subtype="FLOAT")
+    eq_out = DSP_NODES.create("vocal_eq_dynamics").process(
+        ctx,
+        {"vocal_wav": eq_wav, "_step_idx": 1},
+        {
+            "highpass_hz": 80.0,
+            "mud_hz": 420.0,
+            "mud_q": 1.6,
+            "mud_db": -6.0,
+            "nasal_hz": 1100.0,
+            "nasal_db": -2.0,
+            "extra_bands": [{"hz": 2800.0, "q": 2.0, "db": -2.0}],
+            "deesser_intensity": 0.0,
+            "comp_mode": "soft",
+            "comp1_attack_ms": 5.0,
+            "comp1_release_ms": 90.0,
+        },
+    )
+    yeq, _ = sf.read(str(eq_out["vocal_wav"]), dtype="float32")
+    S_in = np.abs(np.fft.rfft(eq_in * np.hanning(len(eq_in)))) ** 2
+    S_out = np.abs(np.fft.rfft(yeq[:, 0] * np.hanning(len(yeq)))) ** 2
+    frq = np.fft.rfftfreq(len(eq_in), d=1.0 / sr)
+    r_in = float(np.sum(S_in[(frq >= 390) & (frq <= 450)])) / (float(np.sum(S_in[(frq >= 1950) & (frq <= 2050)])) + 1e-12)
+    r_out = float(np.sum(S_out[(frq >= 390) & (frq <= 450)])) / (float(np.sum(S_out[(frq >= 1950) & (frq <= 2050)])) + 1e-12)
+    assert r_out < r_in * 0.45, "mud_db=-6dB 应显著压低 420Hz 浑浊频段能量"
+
+    # 2. BreathControllerNode: 仅柔和衰减气口，不误伤柔和元音
+    dur_b = 2.0
+    nb = int(sr * dur_b)
+    tb = np.linspace(0.0, dur_b, nb, endpoint=False, dtype=np.float32)
+    br_sig = np.zeros(nb, dtype=np.float32)
+    hp_b = butter(2, 3000.0 / (0.5 * sr), btype="high", output="sos")
+    b0, b1 = int(0.1 * sr), int(0.7 * sr)
+    br_sig[b0:b1] = 0.045 * sosfilt(hp_b, rng.standard_normal(b1 - b0)).astype(np.float32)
+    v0, v1 = int(0.9 * sr), int(1.9 * sr)
+    br_sig[v0:v1] = 0.14 * np.sin(2.0 * np.pi * 300.0 * tb[v0:v1]).astype(np.float32)
+    br_wav = tmp_path / "breath_in.wav"
+    sf.write(str(br_wav), np.stack([br_sig, br_sig], axis=1), sr, subtype="FLOAT")
+    br_res = DSP_NODES.create("breath_controller").process(
+        ctx, {"vocal_wav": br_wav, "_step_idx": 2}, {"reduction_db": -16.0}
+    )
+    ybr, _ = sf.read(str(br_res["vocal_wav"]), dtype="float32")
+    br_before = float(np.sqrt(np.mean(br_sig[int(0.2 * sr) : int(0.6 * sr)] ** 2)))
+    br_after = float(np.sqrt(np.mean(ybr[int(0.2 * sr) : int(0.6 * sr), 0] ** 2)))
+    vw_before = float(np.sqrt(np.mean(br_sig[int(1.1 * sr) : int(1.8 * sr)] ** 2)))
+    vw_after = float(np.sqrt(np.mean(ybr[int(1.1 * sr) : int(1.8 * sr), 0] ** 2)))
+    assert br_after < br_before * 0.40, "气口段应被显著柔和衰减"
+    assert abs(vw_after - vw_before) / vw_before < 0.08, "浊音元音段不得被气口节点误伤"
+
+    # 3. TubeWarmthNode: 4x 超采样大幅抑制高频非线性饱和折叠混叠 (4*10kHz=40kHz -> 4.1kHz alias)
+    hf = (0.35 * np.sin(2.0 * np.pi * 10000.0 * t)).astype(np.float32)
+    hf_wav = tmp_path / "hf_in.wav"
+    sf.write(str(hf_wav), np.stack([hf, hf], axis=1), sr, subtype="FLOAT")
+    t1 = DSP_NODES.create("tube_warmth").process(
+        ctx, {"vocal_wav": hf_wav, "_step_idx": 3}, {"drive": 3.5, "bias": 0.12, "mix": 1.0, "lp_hz": 20000.0, "oversample": 1}
+    )
+    t4 = DSP_NODES.create("tube_warmth").process(
+        ctx, {"vocal_wav": hf_wav, "_step_idx": 4}, {"drive": 3.5, "bias": 0.12, "mix": 1.0, "lp_hz": 20000.0, "oversample": 4}
+    )
+    y1, _ = sf.read(str(t1["vocal_wav"]), dtype="float32")
+    y4, _ = sf.read(str(t4["vocal_wav"]), dtype="float32")
+    S1 = np.abs(np.fft.rfft(y1[:, 0] * np.hanning(len(y1)))) ** 2
+    S4 = np.abs(np.fft.rfft(y4[:, 0] * np.hanning(len(y4)))) ** 2
+    alias_band = (frq >= 3500.0) & (frq <= 4800.0)  # 40kHz foldback @ 4.1kHz
+    assert float(np.sum(S4[alias_band])) < float(np.sum(S1[alias_band])) * 0.05, "4x 超采样应消除高频饱和混叠"
+
+    # 4. StudioReverbSendNode: preserve_tail_sec 保留结尾自然混响尾音
+    rev_tail = DSP_NODES.create("studio_reverb_send").process(
+        ctx,
+        {"vocal_wav": eq_wav, "_step_idx": 5},
+        {"engine": "convolution", "ir_preset": "studio_hall", "wet_level": 0.30, "preserve_tail_sec": 1.0},
+    )
+    yrt, _ = sf.read(str(rev_tail["vocal_wav"]), dtype="float32")
+    assert len(yrt) >= len(eq_in) + int(0.95 * sr)
+    assert float(np.sqrt(np.mean(yrt[len(eq_in) : len(eq_in) + int(0.3 * sr)] ** 2))) > 1e-4
+
+    # 5. StereoDelaySendNode: pingpong 模式左右声道交替回弹
+    dur_pp = 1.5
+    npp = int(sr * dur_pp)
+    tpp = np.linspace(0.0, dur_pp, npp, endpoint=False, dtype=np.float32)
+    burst = np.zeros(npp, dtype=np.float32)
+    burst[int(0.05 * sr) : int(0.10 * sr)] = 0.4 * np.sin(2.0 * np.pi * 1000.0 * tpp[int(0.05 * sr) : int(0.10 * sr)])
+    pp_wav = tmp_path / "pp_in.wav"
+    sf.write(str(pp_wav), np.stack([burst, burst], axis=1), sr, subtype="FLOAT")
+    pp_out = DSP_NODES.create("stereo_delay_send").process(
+        ctx,
+        {"vocal_wav": pp_wav, "_step_idx": 6},
+        {"mode": "pingpong", "delay_left_ms": 200.0, "delay_right_ms": 200.0, "feedback": 0.55, "wet_level": 0.6, "duck_enabled": False},
+    )
+    ypp, _ = sf.read(str(pp_out["vocal_wav"]), dtype="float32")
+    # 第一拍回声 (~0.25~0.30s) 应落在左声道；第二拍 (~0.45~0.50s) 应弹到右声道
+    e1_l = float(np.sqrt(np.mean(ypp[int(0.24 * sr) : int(0.32 * sr), 0] ** 2)))
+    e1_r = float(np.sqrt(np.mean(ypp[int(0.24 * sr) : int(0.32 * sr), 1] ** 2)))
+    e2_l = float(np.sqrt(np.mean(ypp[int(0.44 * sr) : int(0.52 * sr), 0] ** 2)))
+    e2_r = float(np.sqrt(np.mean(ypp[int(0.44 * sr) : int(0.52 * sr), 1] ** 2)))
+    assert e1_l > e1_r * 5.0 and e2_r > e2_l * 5.0, f"PingPong 应交替回弹: tap1 L/R={e1_l:.4f}/{e1_r:.4f}, tap2 L/R={e2_l:.4f}/{e2_r:.4f}"
+
+
+
 
 
 

@@ -215,9 +215,9 @@ class VocalRiderNode(DspNodePlugin):
 
 @DSP_NODES.register("vocal_eq_dynamics")
 class VocalEqDynamicsNode(DspNodePlugin):
-    """全参量人声 EQ + De-Esser + 可选动态压缩 (none / soft / dual)"""
+    """全参量 N 段人声 EQ（含浑浊/鼻音/任意扩展频段）+ De-Esser + 可控时间常数动态压缩"""
 
-    description = "参量 EQ (高通/暖度/存在感去干涩/空气感) + De-Esser + 可控压缩"
+    description = "N 段参量 EQ (高通/暖度/浑浊/鼻音/存在感/空气感/extra_bands) + De-Esser + 可控时间常数压缩"
 
     def process(self, ctx: JobContext, inputs: Dict[str, Any], params: Dict[str, Any]) -> Dict[str, Any]:
         in_wav = Path(inputs["vocal_wav"])
@@ -227,11 +227,18 @@ class VocalEqDynamicsNode(DspNodePlugin):
         warm_hz = float(params.get("warm_hz", 240.0))
         warm_q = float(params.get("warm_q", 1.1))
         warm_db = float(params.get("warm_db", 0.0))
+        mud_hz = float(params.get("mud_hz", 420.0))
+        mud_q = float(params.get("mud_q", 1.6))
+        mud_db = float(params.get("mud_db", 0.0))
+        nasal_hz = float(params.get("nasal_hz", 1100.0))
+        nasal_q = float(params.get("nasal_q", 2.2))
+        nasal_db = float(params.get("nasal_db", 0.0))
         pres_hz = float(params.get("presence_hz", 3600.0))
         pres_q = float(params.get("presence_q", 1.3))
         pres_db = float(params.get("presence_db", 0.0))
         air_hz = float(params.get("air_hz", 10000.0))
         air_db = float(params.get("air_db", 0.0))
+        extra_bands = params.get("extra_bands") or []
         deesser_i = float(params.get("deesser_intensity", 0.35))
         comp_mode = str(params.get("comp_mode", "soft")).lower()
 
@@ -242,8 +249,18 @@ class VocalEqDynamicsNode(DspNodePlugin):
         ]
         if abs(warm_db) > 0.05:
             filters.append(f"equalizer=f={warm_hz:.1f}:t=q:w={warm_q:.2f}:g={warm_db:.2f}")
+        if abs(mud_db) > 0.05:
+            filters.append(f"equalizer=f={mud_hz:.1f}:t=q:w={mud_q:.2f}:g={mud_db:.2f}")
+        if abs(nasal_db) > 0.05:
+            filters.append(f"equalizer=f={nasal_hz:.1f}:t=q:w={nasal_q:.2f}:g={nasal_db:.2f}")
         if abs(pres_db) > 0.05:
             filters.append(f"equalizer=f={pres_hz:.1f}:t=q:w={pres_q:.2f}:g={pres_db:.2f}")
+        for band in extra_bands:
+            if isinstance(band, dict) and abs(float(band.get("db", 0.0))) > 0.05:
+                b_hz = max(30.0, min(18000.0, float(band.get("hz", 1000.0))))
+                b_q = max(0.3, min(12.0, float(band.get("q", 1.5))))
+                b_db = float(band["db"])
+                filters.append(f"equalizer=f={b_hz:.1f}:t=q:w={b_q:.2f}:g={b_db:.2f}")
         if abs(air_db) > 0.05:
             filters.append(f"treble=g={air_db:.2f}:f={air_hz:.1f}")
         if deesser_i > 0.01:
@@ -252,16 +269,20 @@ class VocalEqDynamicsNode(DspNodePlugin):
         if comp_mode in ("soft", "dual"):
             c1_th = float(params.get("comp1_threshold_db", -16.0))
             c1_r = float(params.get("comp1_ratio", 2.4))
+            c1_atk = max(0.5, float(params.get("comp1_attack_ms", 8.0)))
+            c1_rel = max(10.0, float(params.get("comp1_release_ms", 110.0)))
             c1_mk = max(0.0, float(params.get("comp1_makeup_db", 0.4)))
             filters.append(
-                f"acompressor=threshold={c1_th:.1f}dB:ratio={c1_r:.2f}:attack=8:release=110:makeup={c1_mk:.2f}dB"
+                f"acompressor=threshold={c1_th:.1f}dB:ratio={c1_r:.2f}:attack={c1_atk:.1f}:release={c1_rel:.1f}:makeup={c1_mk:.2f}dB"
             )
         if comp_mode == "dual":
             c2_th = float(params.get("comp2_threshold_db", -21.0))
             c2_r = float(params.get("comp2_ratio", 1.8))
+            c2_atk = max(1.0, float(params.get("comp2_attack_ms", 24.0)))
+            c2_rel = max(20.0, float(params.get("comp2_release_ms", 240.0)))
             c2_mk = max(0.0, float(params.get("comp2_makeup_db", 0.6)))
             filters.append(
-                f"acompressor=threshold={c2_th:.1f}dB:ratio={c2_r:.2f}:attack=24:release=240:makeup={c2_mk:.2f}dB"
+                f"acompressor=threshold={c2_th:.1f}dB:ratio={c2_r:.2f}:attack={c2_atk:.1f}:release={c2_rel:.1f}:makeup={c2_mk:.2f}dB"
             )
         out_gain_db = float(params.get("output_gain_db", 0.0))
         if abs(out_gain_db) > 0.05:
@@ -288,9 +309,12 @@ class VocalEqDynamicsNode(DspNodePlugin):
             ],
             check=True,
         )
+        mud_s = f" | mud={mud_db:+.1f}dB@{mud_hz:.0f}" if abs(mud_db) > 0.05 else ""
+        nas_s = f" | nasal={nasal_db:+.1f}dB@{nasal_hz:.0f}" if abs(nasal_db) > 0.05 else ""
+        ext_s = f" | extra={len(extra_bands)}" if extra_bands else ""
         print(
-            f"[*] [DSP: vocal_eq_dynamics] HP={hp_hz:.0f}Hz | warm={warm_db:+.1f}dB@{warm_hz:.0f} | "
-            f"pres={pres_db:+.1f}dB@{pres_hz:.0f} | air={air_db:+.1f}dB | deess={deesser_i:.2f} | comp={comp_mode}"
+            f"[*] [DSP: vocal_eq_dynamics] HP={hp_hz:.0f}Hz | warm={warm_db:+.1f}dB@{warm_hz:.0f}{mud_s}{nas_s} | "
+            f"pres={pres_db:+.1f}dB@{pres_hz:.0f} | air={air_db:+.1f}dB{ext_s} | deess={deesser_i:.2f} | comp={comp_mode}"
         )
         return {**inputs, "vocal_wav": out_wav}
 
@@ -327,10 +351,15 @@ class StudioReverbSendNode(DspNodePlugin):
         duck_atk_ms = float(params.get("duck_attack_ms", 15.0))
         duck_rel_ms = float(params.get("duck_release_ms", 220.0))
         wet_mid_cut_db = max(0.0, min(float(params.get("wet_mid_cut_db", 2.0)), 9.0))
+        preserve_tail_sec = max(0.0, min(float(params.get("preserve_tail_sec", 0.0)), 4.0))
 
         audio, sr = sf.read(str(in_wav), dtype="float32")
         if audio.ndim == 1:
             audio = np.stack([audio, audio], axis=1)
+        orig_n = audio.shape[0]
+        tail_pad = int(round(preserve_tail_sec * sr))
+        if tail_pad > 0:
+            audio = np.vstack([audio, np.zeros((tail_pad, audio.shape[1]), dtype=np.float32)])
         ch_first = np.ascontiguousarray(audio.T, dtype=np.float32)
 
         if engine == "convolution":
@@ -343,15 +372,27 @@ class StudioReverbSendNode(DspNodePlugin):
                 sr=sr,
                 rt60_override=float(rt60_ov) if rt60_ov is not None else None,
             )
-            # 对输入到混响总线的干声做 Abbey Road 高低切后再与立体声 IR 卷积
+            # 对输入到混响总线的干声做 Abbey Road 高低切后再与立体声 IR 卷积（支持 preserve_tail_sec 保留结尾自然尾音）
             nyq = sr * 0.5
-            send_sig = ch_first.copy()
+            send_sig = ch_first[:, :orig_n].copy()
             if 20.0 < hp_hz < nyq * 0.5:
                 send_sig = sosfilt(butter(2, hp_hz / nyq, btype="high", output="sos"), send_sig, axis=1).astype(np.float32)
             if hp_hz < lp_hz < nyq * 0.95:
                 send_sig = sosfilt(butter(2, lp_hz / nyq, btype="low", output="sos"), send_sig, axis=1).astype(np.float32)
-            wet_l = fftconvolve(send_sig[0], ir[:, 0], mode="full")[: send_sig.shape[1]]
-            wet_r = fftconvolve(send_sig[1], ir[:, 1], mode="full")[: send_sig.shape[1]]
+            out_n = ch_first.shape[1]
+            wet_l_full = fftconvolve(send_sig[0], ir[:, 0], mode="full")
+            wet_r_full = fftconvolve(send_sig[1], ir[:, 1], mode="full")
+            wet_l = np.zeros(out_n, dtype=np.float32)
+            wet_r = np.zeros(out_n, dtype=np.float32)
+            copy_n = min(out_n, len(wet_l_full))
+            wet_l[:copy_n] = wet_l_full[:copy_n]
+            wet_r[:copy_n] = wet_r_full[:copy_n]
+            if tail_pad > 0:
+                fade_tail = min(tail_pad, int(sr * 0.12))
+                if fade_tail > 1:
+                    ramp_out = np.linspace(1.0, 0.0, fade_tail, dtype=np.float32)
+                    wet_l[-fade_tail:] *= ramp_out
+                    wet_r[-fade_tail:] *= ramp_out
             wet = np.stack([wet_l, wet_r], axis=0).astype(np.float32)
             mode_info = f"conv({ir_tag})"
         else:
@@ -441,6 +482,9 @@ class TubeWarmthNode(DspNodePlugin):
         bias = float(params.get("bias", 0.08))
         mix = float(params.get("mix", 0.25))
         lp_hz = float(params.get("lp_hz", 7500.0))
+        oversample = int(params.get("oversample", 2))
+        if oversample not in (1, 2, 4):
+            oversample = 2
 
         if mix <= 0.001:
             shutil.copy2(in_wav, out_wav)
@@ -450,9 +494,17 @@ class TubeWarmthNode(DspNodePlugin):
         if audio.ndim == 1:
             audio = np.stack([audio, audio], axis=1)
 
-        # 非对称 tanh 软削波产生温暖的偶次谐波，并移除直流偏置
-        sat = np.tanh(audio * drive + bias) - np.tanh(bias)
-        sat = sat / max(drive, 1.0)
+        # 2x/4x 超采样非对称 tanh 软削波：产生温暖偶次谐波同时大幅抑制高频齿音区的混叠毛刺
+        if oversample > 1 and len(audio) >= 32:
+            from scipy.signal import resample_poly
+
+            up = resample_poly(audio, oversample, 1, axis=0).astype(np.float32)
+            sat_up = (np.tanh(up * drive + bias) - np.tanh(bias)) / max(drive, 1.0)
+            sat = resample_poly(sat_up, 1, oversample, axis=0)[: len(audio)].astype(np.float32)
+            if len(sat) < len(audio):
+                sat = np.vstack([sat, np.zeros((len(audio) - len(sat), sat.shape[1]), dtype=np.float32)])
+        else:
+            sat = (np.tanh(audio * drive + bias) - np.tanh(bias)) / max(drive, 1.0)
 
         # 对饱和湿声轨做柔和高频滚降，避免高次谐波发刺
         nyq = sr * 0.5
@@ -467,7 +519,10 @@ class TubeWarmthNode(DspNodePlugin):
 
         out = (audio * (1.0 - mix) + sat * mix).astype(np.float32)
         sf.write(str(out_wav), out, sr, subtype="FLOAT")
-        print(f"[*] [DSP: tube_warmth] drive={drive:.2f} | bias={bias:.2f} | mix={mix:.2f} | lp={lp_hz:.0f}Hz")
+        print(
+            f"[*] [DSP: tube_warmth] drive={drive:.2f} | bias={bias:.2f} | mix={mix:.2f} | "
+            f"lp={lp_hz:.0f}Hz | os={oversample}x"
+        )
         return {**inputs, "vocal_wav": out_wav}
 
 
@@ -493,10 +548,15 @@ class StereoDelaySendNode(DspNodePlugin):
             "vocal_wav": out_wav,
         }
 
-        from pedalboard import Delay, HighpassFilter, LowpassFilter, Pedalboard
-
+        mode = str(params.get("mode", "mono")).lower()
         delay_ms = _resolve_bpm_ms(ctx, params.get("delay_ms", 240.0), default_ms=240.0)
-        feedback = float(params.get("feedback", 0.18))
+        delay_l_ms = _resolve_bpm_ms(ctx, params.get("delay_left_ms", delay_ms), default_ms=delay_ms)
+        delay_r_ms = _resolve_bpm_ms(
+            ctx,
+            params.get("delay_right_ms", delay_ms * 1.5 if mode == "dual" else delay_l_ms),
+            default_ms=delay_ms * 1.5 if mode == "dual" else delay_l_ms,
+        )
+        feedback = float(np.clip(params.get("feedback", 0.18), 0.0, 0.82))
         hp_hz = float(params.get("hp_hz", 300.0))
         lp_hz = float(params.get("lp_hz", 3800.0))
         duck_enabled = bool(params.get("duck_enabled", False))
@@ -509,14 +569,65 @@ class StereoDelaySendNode(DspNodePlugin):
             audio = np.stack([audio, audio], axis=1)
         ch_first = np.ascontiguousarray(audio.T, dtype=np.float32)
 
-        board = Pedalboard(
-            [
-                HighpassFilter(cutoff_frequency_hz=hp_hz),
-                LowpassFilter(cutoff_frequency_hz=lp_hz),
-                Delay(delay_seconds=delay_ms / 1000.0, feedback=feedback, mix=1.0),
-            ]
-        )
-        wet = board(ch_first, sr)
+        if mode in ("dual", "pingpong"):
+            from scipy.signal import butter, sosfilt
+
+            nyq = sr * 0.5
+            send_sig = ch_first.copy()
+            if 20.0 < hp_hz < nyq * 0.5:
+                send_sig = sosfilt(butter(2, hp_hz / nyq, btype="high", output="sos"), send_sig, axis=1).astype(np.float32)
+            if hp_hz < lp_hz < nyq * 0.95:
+                send_sig = sosfilt(butter(2, lp_hz / nyq, btype="low", output="sos"), send_sig, axis=1).astype(np.float32)
+
+            n_samp = send_sig.shape[1]
+            d_l = max(1, int(round(sr * delay_l_ms / 1000.0)))
+            d_r = max(1, int(round(sr * delay_r_ms / 1000.0)))
+            wet_l = np.zeros(n_samp, dtype=np.float32)
+            wet_r = np.zeros(n_samp, dtype=np.float32)
+
+            if mode == "dual":
+                # 独立左右延迟（例如左 1/8、右 1/8D），逐次叠加反馈回声至 -60dB 以下
+                for ch_idx, (d_step, out_arr) in enumerate(((d_l, wet_l), (d_r, wet_r))):
+                    tap_gain = 1.0
+                    offset = d_step
+                    while offset < n_samp and tap_gain > 1e-3:
+                        out_arr[offset:] += send_sig[ch_idx, : n_samp - offset] * tap_gain
+                        tap_gain *= feedback
+                        offset += d_step
+                        if feedback <= 1e-4:
+                            break
+            else:
+                # 真乒乓延迟：单声道发送先落左声道 (d_l)，再弹右声道 (+d_r)，交替衰减
+                mono_send = 0.5 * (send_sig[0] + send_sig[1])
+                tap_gain = 1.0
+                offset = d_l
+                to_left = True
+                while offset < n_samp and tap_gain > 1e-3:
+                    if to_left:
+                        wet_l[offset:] += mono_send[: n_samp - offset] * tap_gain
+                        offset += d_r
+                    else:
+                        wet_r[offset:] += mono_send[: n_samp - offset] * tap_gain
+                        offset += d_l
+                    tap_gain *= feedback
+                    to_left = not to_left
+                    if feedback <= 1e-4:
+                        break
+            wet = np.stack([wet_l, wet_r], axis=0).astype(np.float32)
+            mode_tag = f"{mode}(L={delay_l_ms:.0f}ms,R={delay_r_ms:.0f}ms)"
+        else:
+            from pedalboard import Delay, HighpassFilter, LowpassFilter, Pedalboard
+
+            board = Pedalboard(
+                [
+                    HighpassFilter(cutoff_frequency_hz=hp_hz),
+                    LowpassFilter(cutoff_frequency_hz=lp_hz),
+                    Delay(delay_seconds=delay_ms / 1000.0, feedback=feedback, mix=1.0),
+                ]
+            )
+            wet = board(ch_first, sr)
+            mode_tag = f"mono({delay_ms:.0f}ms)"
+
         if duck_enabled:
             wet = _apply_wet_ducking(
                 ch_first,
@@ -529,7 +640,7 @@ class StereoDelaySendNode(DspNodePlugin):
         mixed = (ch_first + wet * wet_level).T.astype(np.float32)
         sf.write(str(out_wav), mixed, sr, subtype="FLOAT")
         duck_str = f" | duck=-{duck_depth_db:.1f}dB" if duck_enabled else ""
-        print(f"[*] [DSP: stereo_delay_send] delay={delay_ms:.0f}ms | fb={feedback:.2f} | wet={wet_level:.2f}{duck_str}")
+        print(f"[*] [DSP: stereo_delay_send] {mode_tag} | fb={feedback:.2f} | wet={wet_level:.2f}{duck_str}")
         return {
             **inputs,
             "dry_vocal_wav": inputs.get("dry_vocal_wav") or in_wav,
@@ -633,3 +744,95 @@ class DynamicDeEsserNode(DspNodePlugin):
             f"th={threshold_db:.1f}dB | max_red={max_red_db:.1f}dB | applied_peak={min_red:.2f}dB"
         )
         return {**inputs, "vocal_wav": out_wav}
+
+
+@DSP_NODES.register("breath_controller")
+class BreathControllerNode(DspNodePlugin):
+    """自然气口柔和衰减节点（定量衰减 -12~-24dB 换气声而非硬切静音，可选回混原唱纯净 aspiration.wav）"""
+
+    description = "自然气口柔和衰减与可选原声呼吸回混 (reduction_db / hi_lo_ratio / aspiration_reblend_db)"
+
+    def process(self, ctx: JobContext, inputs: Dict[str, Any], params: Dict[str, Any]) -> Dict[str, Any]:
+        import numpy as np
+        import soundfile as sf
+        from scipy.signal import butter, sosfilt
+
+        in_wav = Path(inputs["vocal_wav"])
+        out_wav = ctx.job_dir / f"dsp_{inputs.get('_step_idx', 0):02d}_breath_ctrl.wav"
+
+        reduction_db = -abs(float(params.get("reduction_db", -14.0)))
+        min_rms = float(params.get("min_rms", 0.003))
+        max_rel_ratio = float(params.get("max_rel_to_p85", 0.55))
+        hi_lo_ratio = float(params.get("hi_lo_ratio", 1.15))
+        min_zcr = float(params.get("min_zcr", 0.08))
+        atk_ms = float(params.get("attack_ms", 12.0))
+        rel_ms = float(params.get("release_ms", 80.0))
+        reblend_db = params.get("aspiration_reblend_db")
+
+        audio, sr = sf.read(str(in_wav), dtype="float32")
+        if audio.ndim == 1:
+            audio = np.stack([audio, audio], axis=1)
+        nyq = sr * 0.5
+        if len(audio) < 1024 or nyq <= 5000.0:
+            shutil.copy2(in_wav, out_wav)
+            return {**inputs, "vocal_wav": out_wav}
+
+        mono = audio.mean(axis=1)
+        sos_hi = butter(2, [1800.0 / nyq, min(9000.0, nyq * 0.9) / nyq], btype="band", output="sos")
+        sos_lo = butter(2, [80.0 / nyq, 650.0 / nyq], btype="band", output="sos")
+        y_hi = sosfilt(sos_hi, mono).astype(np.float32)
+        y_lo = sosfilt(sos_lo, mono).astype(np.float32)
+
+        hop = max(1, int(round(sr * 0.01)))  # 10ms
+        nf = max(1, len(mono) // hop)
+        m_blk = mono[: nf * hop].reshape(nf, hop)
+        full_rms = np.sqrt(np.mean(m_blk ** 2, axis=1) + 1e-12)
+        hi_rms = np.sqrt(np.mean(y_hi[: nf * hop].reshape(nf, hop) ** 2, axis=1) + 1e-12)
+        lo_rms = np.sqrt(np.mean(y_lo[: nf * hop].reshape(nf, hop) ** 2, axis=1) + 1e-12)
+        zcr = np.mean(np.abs(np.diff(np.signbit(m_blk).astype(np.int8), axis=1)), axis=1)
+
+        p85 = float(np.percentile(full_rms, 85))
+        max_breath_rms = max(p85 * max_rel_ratio, 0.02)
+        # 严格识别非浊音气口：中低电平 + 高频气流压倒基频低频 + 较高过零率（绝不误伤柔和元音！）
+        is_breath = (
+            (full_rms >= min_rms)
+            & (full_rms <= max_breath_rms)
+            & (hi_rms > lo_rms * hi_lo_ratio)
+            & (zcr >= min_zcr)
+        )
+
+        target_db = np.where(is_breath, reduction_db, 0.0).astype(np.float32)
+        a_c = float(np.exp(-10.0 / max(atk_ms, 1.0)))
+        r_c = float(np.exp(-10.0 / max(rel_ms, 5.0)))
+        smooth_db = np.zeros_like(target_db)
+        cur = 0.0
+        for i in range(nf):
+            x = float(target_db[i])
+            c = a_c if x < cur else r_c
+            cur = c * cur + (1.0 - c) * x
+            smooth_db[i] = cur
+
+        t_f = (np.arange(nf, dtype=np.float32) + 0.5) * hop
+        db_s = np.interp(np.arange(len(audio), dtype=np.float32), t_f, smooth_db).astype(np.float32)
+        gain_s = (10.0 ** (db_s / 20.0)).astype(np.float32)
+        out = (audio * gain_s[:, None]).astype(np.float32)
+
+        # 若存在 prep 分离出的纯净原唱气口轨 aspiration.wav 且配置了回混电平，则平滑回混自然呼吸
+        asp_wav = ctx.job_dir / "aspiration.wav"
+        reblend_info = ""
+        if reblend_db is not None and asp_wav.is_file():
+            ay, asr = sf.read(str(asp_wav), dtype="float32")
+            if ay.ndim == 1:
+                ay = np.stack([ay, ay], axis=1)
+            if asr == sr and len(ay) > 0:
+                na = min(len(out), len(ay))
+                out[:na] += ay[:na, : out.shape[1]] * float(10.0 ** (float(reblend_db) / 20.0))
+                reblend_info = f" | asp_reblend={float(reblend_db):+.1f}dB"
+
+        sf.write(str(out_wav), out, sr, subtype="FLOAT")
+        breath_pct = float(np.mean(is_breath) * 100.0)
+        print(
+            f"[*] [DSP: breath_controller] detected={breath_pct:.1f}% | red={reduction_db:.1f}dB{reblend_info}"
+        )
+        return {**inputs, "vocal_wav": out_wav}
+
