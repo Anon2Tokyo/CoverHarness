@@ -20,6 +20,11 @@
 | **M3** | 分离链升级与「鼓组免疫」伴奏变调 | 全链 float32、去混响+回声、和声独立轨、移调不伤鼓组瞬态 | `[x] 已完成` |
 | **M4** | 录音室级 DSP 混音链补完 | N 段参数 EQ、气口柔和控制、超采样饱和、混响尾音与乒乓延迟 | `[x] 已完成` |
 | **M5** | 歌唱神经质检与 MixCritic 自愈闭环 | PSR/相位/混音后复检、`SingMOS-Pro`、`Audiobox`、结构化修复提示 | `[x] 已完成` |
+| **M6** | 逐句「F0 × H1-H2」双维参考自动路由 | 乐句级音高+闭合度双维匹配 `soft/mid/belt/high`，告别高潮偏素与假声误切怒音 | `[ ] 待开始` |
+| **M7** | 可选并行压缩增厚节点 `parallel_vocal_crush` | 1176 风格中低频并行重压 + 偶次谐波增厚，按曲风按需开关，零抒情歌副作用 | `[ ] 待开始` |
+| **M8** | 跨性别八度解耦与和声多声部防劈音诊断 | 自动计算男↔女高/低八度伴奏无损解耦方案，量化和声多声部转换风险 | `[ ] 待开始` |
+| **M9** | 多参考声纹审计与引擎感知修复闭环 | 按段对齐实际参考干声消除误报；全部审计器精准感知 `seed_vc` vs `rvc_v2` | `[ ] 待开始` |
+| **M10** | 全自动参考提取 `extract-refs` + 文档与回归测试 | 一键从角色无损素材按 F0×H1-H2 四象限切出四档参考，补齐单测与 `SKILL.md` | `[ ] 待开始` |
 
 ---
 
@@ -150,3 +155,87 @@
   - 改动：
     - 全部 8 个 Auditor 统一输出 `repair_hints: [{"param_path", "action", "suggested_delta", "bounds", "reason", "spans"}]`，并由 `cli.py` 汇总到 `vocal_audit.json` 与 `mix_audit.json` 顶层，供 AI Agent 单轮精准自愈。
     - `skills/coverharness/SKILL.md` 全面升级至 V3.0 协议；全部 **21/21** CPU 单元测试通过。
+
+---
+
+# CoverHarness V3.1 表现力与全曲风泛化升级计划（M6–M10）
+
+> **核心原则**：100% 建立在通用物理声学指标之上，**全歌曲、全语种、全角色通用且零黑盒硬编码**；底层做强传感器与可选武器库，参数与开关仍由 AI Agent 读完 `song_profile.json` 后声明式写入 `recipe.json`。
+
+---
+
+## M6：逐句「F0 × H1-H2」双维参考自动路由
+
+- [ ] **M6.1 乐句切分与双维（音高 × 发声闭合度）参考匹配引擎**
+  - 文件：`src/coverharness/analyzers/features.py`、`src/coverharness/analyzers/acoustic_profiler.py`、`src/coverharness/cli.py`
+  - 改动：
+    - 新增 `analyze_phrase_routing(voc_m, sr, f0, voiced, f0_frame_sec, target_pitch, character_profile)`：
+      - 基于活跃人声静音谷（`>= 0.45s`）切分乐句，并合并过短碎句（`< 1.8s`）；
+      - 计算每个乐句移调后的 `projected_f0_p50_hz / p90_hz`、声带闭合度 `h1_h2_db`、频谱倾斜 `spectral_tilt_db_per_oct`、`effort_label`；
+      - 与角色 `acoustic_profile.refs_profile` 做 **标准化双维加权距离匹配**（移调后对数音高差 + `H1-H2` 发声闭合度差 + 频谱倾斜差），输出 `phrase_routing_map`（含每个乐句推荐 `ref_key`、理由与置信度，确保高音实声选 `belt/high`、高音气声假声选 `soft`）。
+    - 在 `cli.py` 的 `analyze` 阶段合并输出 `phrase_routing_map` 到 `song_profile.json`。
+- [ ] **M6.2 Seed-VC 转换器支持按双维路由自动分桶推理**
+  - 文件：`src/coverharness/converters/seed_vc.py`、`src/coverharness/recipe.py`
+  - 改动：
+    - 支持在 `convert.params` 声明 `"auto_ref_routing": true`（默认 `false`，完全向后兼容）；
+    - 开启时自动读取 `song_profile.json` 的 `phrase_routing_map`（若当前 `pitch` 与分析时默认推荐不同，实时按当前 `pitch` 重新计算目标 F0 匹配），按 `ref_key` 分桶打包推理（每档参考仅加载 1 次模型），再用重叠余弦交叉淡化平滑拼回整轨；同时保留每桶可叠加 `section_overrides` / `ref_overrides`（如针对 `belt/high` 提高 `cfg_rate`）。
+- [ ] **M6.3 验收与单测**
+  - 在 `tests/test_harness_core.py` 新增 M6 单元测试：验证高音实声（低 `H1-H2`）路由至 `belt`、高音气声（高 `H1-H2`）路由至 `soft`、低音柔和路由至 `soft`，以及 `seed_vc` `_apply_envelope_and_gate` 局部段落缩放回归测试（覆盖 `6f7bff0`）。
+
+---
+
+## M7：可选并行压缩与谐波增厚插件 `parallel_vocal_crush`
+
+- [ ] **M7.1 新增 `@DSP_NODES.register("parallel_vocal_crush")` 插件**
+  - 文件：`src/coverharness/dsp/vocal_nodes.py`、`src/coverharness/dsp/__init__.py`、`src/coverharness/recipe.py`
+  - 改动：
+    - 纯 NumPy/SciPy 零新增外部依赖，支持：`hp_hz`（默认 `180Hz`）、`lp_hz`（默认 `4500Hz`）、`threshold_db`、`ratio`（默认 `6.0`，快启动重压）、`attack_ms`、`release_ms`、`drive`（轻度偶次谐波饱和）、`oversample`、`mix`（并行干湿比，默认 `0.15`）、`makeup_db`；
+    - 完整接入 `mix.vocal_chain`、`mix.section_overrides` 和 `mix.span_overrides`；`init-recipe` 模板中默认 `enabled: false`，由 AI Agent 按伴奏密度与曲风声明式开启。
+- [ ] **M7.2 验收与单测**
+  - 新增 M7 单元测试：验证并行支路在不抬高主峰值削波的前提下有效提升中低频密度（RMS/胸声厚度）与偶次谐波，且 `mix=0.0` 时严格透明无损。
+
+---
+
+## M8：跨性别八度解耦与和声多声部防劈音诊断
+
+- [ ] **M8.1 跨性别/大跨度八度解耦建议**
+  - 文件：`src/coverharness/analyzers/acoustic_profiler.py`
+  - 改动：
+    - 在 `pitch_profile` 中，当推荐移调跨度 `abs(rec_vocal_pitch) >= 5` 或存在显著男女跨度时，自动额外计算对称的八度解耦候选方案（`octave_relief_options`：枚举使伴奏移调落在 `[-2, +2]` 内的 `vocal_pitch = inst_pitch ± 12`，给出 `projected_p10/p50/p90`、`below_comfort_min_pct`、`above_ceiling_pct` 与伴奏移调失真风险），供 AI Agent 在《发如雪》《富士山下》等跨性别翻唱时一键选出伴奏近零移调方案。
+- [ ] **M8.2 和声多声部风险检测（`harmony_polyphony_risk`）**
+  - 文件：`src/coverharness/analyzers/features.py`、`src/coverharness/analyzers/acoustic_profiler.py`
+  - 改动：
+    - 新增 `analyze_harmony_polyphony(bg_mono, sr)`：在活跃和声帧计算 Chroma 活跃音级熵/有效音级数、频谱谐波多峰复杂度，输出 `polyphony_score`（0–1）、`active_pitch_classes_median`、`convert_harmony_safe: bool` 与建议原因，写入 `song_profile.json["harmony_profile"]`。
+- [ ] **M8.3 验收与单测**
+  - 新增 M8 单元测试：验证男低音（`130Hz`）对女高音目标自动给出 `+12 / inst=0` 八度解耦建议；验证单音纯正弦和声判定 `convert_harmony_safe=True`，三和弦复调和声判定 `convert_harmony_safe=False`。
+
+---
+
+## M9：多参考自适应声纹审计与引擎感知修复闭环
+
+- [ ] **M9.1 多参考自适应 `speaker_similarity_auditor`**
+  - 文件：`src/coverharness/auditors/similarity_auditor.py`、`src/coverharness/cli.py`
+  - 改动：
+    - 自动加载角色 `refs` 下的全部可用参考干声（`default / soft / mid / belt / high`）计算声纹向量库；
+    - 读取 `recipe.json` 中各段实际指定的 `ref_key`（以及每个段落匹配到的最佳参考 `best_ref_key`），按段对齐计算相似度并同时保留与 `default` 的基线对比，彻底消除“轻声主歌跟摇滚默认参考硬比导致误报”的问题。
+- [ ] **M9.2 全部 Vocal 审计器引擎感知（Engine-Aware `repair_hints`）**
+  - 文件：`src/coverharness/auditors/similarity_auditor.py`、`src/coverharness/auditors/roughness_auditor.py`、`src/coverharness/auditors/pitch_auditor.py`、`src/coverharness/auditors/vocal_auditor.py`、`src/coverharness/cli.py`
+  - 改动：
+    - `cli.py` 向 Vocal 审计器传入当前 `engine` 与 `convert_cfg`；
+    - 当 `engine == "seed_vc"` 时，不再错误推送 RVC 专属的 `index_rate` / `f0_method=crepe`，而是精准输出 Seed-VC 专属修复建议（如 `cfg_rate`、`ref_key`、`diffusion_steps`、`rms_mix_rate`、局部 `span_overrides` 重跑配置）。
+- [ ] **M9.3 验收与单测**
+  - 新增 M9 单元测试：验证 `seed_vc` 模式下审计器输出的 `repair_hints` 零 RVC 字段残留，且多参考匹配逻辑正确选择每段对应参考。
+
+---
+
+## M10：全自动四象限参考提取 CLI（`extract-refs`）+ 文档与全量回归
+
+- [ ] **M10.1 新增 `coverharness extract-refs` CLI**
+  - 文件：`src/coverharness/character.py`、`src/coverharness/cli.py`
+  - 改动：
+    - 扫描指定目录（支持已分离的 `clean_vocals.wav` 或任意音频文件目录，若存在配套 `instrumental.wav` 则自动核验低伴奏泄露与高独唱信噪比）；
+    - 以 10s 滑窗筛选最干净独唱片段，按**该角色自身 F0 分布分位数 × `H1-H2` 闭合度四象限**自动挑出最优 `ref_soft.wav`、`ref_mid.wav`、`ref_default.wav`、`ref_belt.wav`、`ref_high.wav`（带 65Hz HPF、-1.5 dBFS 峰值归一、25ms 余弦淡入淡出）；
+    - 自动非破坏性更新 `models/<CHAR>/metadata.json` 的 `refs` 并联动执行 `profile-character`。
+- [ ] **M10.2 同步 `SKILL.md` / `README` 与全量回归测试**
+  - 文件：`skills/coverharness/SKILL.md`、`tests/test_harness_core.py`
+  - 改动：更新 V3.1 全套 Agent 调参决策协议（双维路由、`parallel_vocal_crush` 开关条件、八度解耦、和声防劈音、多参考审计、`extract-refs` 工作流），跑通全量单元测试并逐阶段提交。
