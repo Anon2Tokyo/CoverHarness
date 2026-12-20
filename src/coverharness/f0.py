@@ -34,6 +34,18 @@ def _suppress_isolated_octave_glitches(f0, voiced_hint):
     return median_filter(arr, size=3).astype(np.float32)
 
 
+_SWIFTF0_DETECTOR = None
+
+
+def _get_swiftf0_detector():
+    global _SWIFTF0_DETECTOR
+    if _SWIFTF0_DETECTOR is None:
+        from swift_f0 import SwiftF0  # type: ignore
+
+        _SWIFTF0_DETECTOR = SwiftF0()
+    return _SWIFTF0_DETECTOR
+
+
 def extract_f0_contour(
     y_mono,
     sr: int,
@@ -60,14 +72,15 @@ def extract_f0_contour(
     rms_th = max(float(np.percentile(rms, 90)) * 0.12, 0.008)
     voiced_hint = rms >= rms_th
 
-    # 1. 优先尝试可选 SwiftF0（若用户已安装）
+    # 1. 优先尝试可选 SwiftF0（兼容 v0.3+ detect() 与旧版 detect_from_array()）
     if prefer_backend in ("auto", "swift_f0"):
         try:
-            from swift_f0 import SwiftF0  # type: ignore
-
+            detector = _get_swiftf0_detector()
             y_16k = librosa.resample(y_mono, orig_sr=sr, target_sr=16000) if sr != 16000 else y_mono.astype(np.float32)
-            detector = SwiftF0(fmin=fmin, fmax=fmax)
-            res = detector.detect_from_array(y_16k, 16000)
+            if hasattr(detector, "detect"):
+                res = detector.detect(y_16k, 16000, fmin=fmin, fmax=fmax)
+            else:
+                res = detector.detect_from_array(y_16k, 16000)
             t_sw = np.asarray(res.timestamps, dtype=np.float32)
             p_sw = np.asarray(res.pitch_hz, dtype=np.float32)
             c_sw = np.asarray(res.confidence, dtype=np.float32)

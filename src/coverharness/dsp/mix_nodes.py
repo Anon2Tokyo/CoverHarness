@@ -23,21 +23,27 @@ def _pitch_shift_array(audio, sr: int, semitones: float, backend: str = "pedalbo
         audio = np.stack([audio, audio], axis=1)
     audio_f = np.ascontiguousarray(audio, dtype=np.float32)
 
-    if str(backend).lower() in ("signalsmith", "signalsmith_stretch"):
+    if str(backend).lower() in ("signalsmith", "signalsmith_stretch", "python_stretch"):
         try:
-            import signalsmith_stretch  # type: ignore
+            try:
+                import python_stretch as _ps  # type: ignore
 
-            stretch = signalsmith_stretch.Stretch()
+                stretch = _ps.Signalsmith.Stretch()
+            except ImportError:
+                import signalsmith_stretch as _ss  # type: ignore
+
+                stretch = _ss.Stretch()
+
             stretch.preset(audio_f.shape[1], sr)
             stretch.setTransposeSemitones(float(semitones))
-            shifted = stretch.process(audio_f.T).T.astype(np.float32)
+            shifted = np.asarray(stretch.process(np.ascontiguousarray(audio_f.T, dtype=np.float32)), dtype=np.float32).T
             if shifted.shape[0] > orig_len:
                 shifted = shifted[:orig_len]
             elif shifted.shape[0] < orig_len:
                 shifted = np.vstack([shifted, np.zeros((orig_len - shifted.shape[0], shifted.shape[1]), dtype=np.float32)])
             return shifted
         except Exception as exc:
-            print(f"[!] signalsmith-stretch 不可用 ({exc})，优雅回退至 pedalboard.PitchShift")
+            print(f"[!] signalsmith-stretch (python-stretch) 不可用 ({exc})，优雅回退至 pedalboard.PitchShift")
 
     from pedalboard import Pedalboard, PitchShift
 
