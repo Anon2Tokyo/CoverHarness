@@ -21,7 +21,7 @@
 | **M4** | 录音室级 DSP 混音链补完 | N 段参数 EQ、气口柔和控制、超采样饱和、混响尾音与乒乓延迟 | `[x] 已完成` |
 | **M5** | 歌唱神经质检与 MixCritic 自愈闭环 | PSR/相位/混音后复检、`SingMOS-Pro`、`Audiobox`、结构化修复提示 | `[x] 已完成` |
 | **M6** | 逐句「F0 × H1-H2」双维参考自动路由 | 乐句级音高+闭合度双维匹配 `soft/mid/belt/high`，告别高潮偏素与假声误切怒音 | `[x] 已完成` |
-| **M7** | 可选并行压缩增厚节点 `parallel_vocal_crush` | 1176 风格中低频并行重压 + 偶次谐波增厚，按曲风按需开关，零抒情歌副作用 | `[ ] 待开始` |
+| **M7** | 可选并行压缩增厚节点 `parallel_vocal_crush` | 1176 风格中低频并行重压 + 偶次谐波增厚，按曲风按需开关，零抒情歌副作用 | `[x] 已完成` |
 | **M8** | 跨性别八度解耦与和声多声部防劈音诊断 | 自动计算男↔女高/低八度伴奏无损解耦方案，量化和声多声部转换风险 | `[ ] 待开始` |
 | **M9** | 多参考声纹审计与引擎感知修复闭环 | 按段对齐实际参考干声消除误报；全部审计器精准感知 `seed_vc` vs `rvc_v2` | `[ ] 待开始` |
 | **M10** | 全自动参考提取 `extract-refs` + 文档与回归测试 | 一键从角色无损素材按 F0×H1-H2 四象限切出四档参考，补齐单测与 `SKILL.md` | `[ ] 待开始` |
@@ -186,12 +186,12 @@
 
 ## M7：可选并行压缩与谐波增厚插件 `parallel_vocal_crush`
 
-- [ ] **M7.1 新增 `@DSP_NODES.register("parallel_vocal_crush")` 插件**
+- [x] **M7.1 新增 `@DSP_NODES.register("parallel_vocal_crush")` 插件**
   - 文件：`src/coverharness/dsp/vocal_nodes.py`、`src/coverharness/dsp/__init__.py`、`src/coverharness/recipe.py`
   - 改动：
     - 纯 NumPy/SciPy 零新增外部依赖，支持：`hp_hz`（默认 `180Hz`）、`lp_hz`（默认 `4500Hz`）、`threshold_db`、`ratio`（默认 `6.0`，快启动重压）、`attack_ms`、`release_ms`、`drive`（轻度偶次谐波饱和）、`oversample`、`mix`（并行干湿比，默认 `0.15`）、`makeup_db`；
     - 完整接入 `mix.vocal_chain`、`mix.section_overrides` 和 `mix.span_overrides`；`init-recipe` 模板中默认 `enabled: false`，由 AI Agent 按伴奏密度与曲风声明式开启。
-- [ ] **M7.2 验收与单测**
+- [x] **M7.2 验收与单测**
   - 新增 M7 单元测试：验证并行支路在不抬高主峰值削波的前提下有效提升中低频密度（RMS/胸声厚度）与偶次谐波，且 `mix=0.0` 时严格透明无损。
 
 ---

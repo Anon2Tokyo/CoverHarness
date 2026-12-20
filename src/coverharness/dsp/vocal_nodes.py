@@ -836,3 +836,111 @@ class BreathControllerNode(DspNodePlugin):
         )
         return {**inputs, "vocal_wav": out_wav}
 
+
+@DSP_NODES.register("parallel_vocal_crush")
+class ParallelVocalCrushNode(DspNodePlugin):
+    """录音室并行重压缩 + 偶次谐波增厚节点（1176 风格中低频胸声支撑，零相位带通防梳状滤波，按曲风按需开启）"""
+
+    description = "并行重压缩与谐波增厚 (hp_hz/lp_hz/threshold_db/ratio/drive/mix)，专治大副歌单薄与偏素"
+
+    def process(self, ctx: JobContext, inputs: Dict[str, Any], params: Dict[str, Any]) -> Dict[str, Any]:
+        import numpy as np
+        import soundfile as sf
+        from scipy.signal import butter, resample_poly, sosfiltfilt
+
+        in_wav = Path(inputs["vocal_wav"])
+        out_wav = ctx.job_dir / f"dsp_{inputs.get('_step_idx', 0):02d}_parallel_crush.wav"
+
+        mix = max(0.0, min(1.0, float(params.get("mix", 0.15))))
+        if mix <= 0.001:
+            shutil.copy2(in_wav, out_wav)
+            return {**inputs, "vocal_wav": out_wav}
+
+        hp_hz = max(40.0, float(params.get("hp_hz", 180.0)))
+        lp_hz = float(params.get("lp_hz", 4500.0))
+        threshold_db = float(params.get("threshold_db", -24.0))
+        ratio = max(1.0, float(params.get("ratio", 6.0)))
+        attack_ms = max(0.5, float(params.get("attack_ms", 4.0)))
+        release_ms = max(15.0, float(params.get("release_ms", 85.0)))
+        drive = max(1.0, float(params.get("drive", 1.75)))
+        bias = float(params.get("bias", 0.08))
+        oversample = int(params.get("oversample", 2))
+        makeup_db = float(params.get("makeup_db", 6.0))
+
+        audio, sr = sf.read(str(in_wav), dtype="float32")
+        if audio.ndim == 1:
+            audio = np.stack([audio, audio], axis=1)
+        n_samples = len(audio)
+        nyq = sr * 0.5
+        if n_samples < 64 or nyq <= hp_hz * 1.5:
+            shutil.copy2(in_wav, out_wav)
+            return {**inputs, "vocal_wav": out_wav}
+
+        # 1. 零相位带通聚焦胸声与基干区（防止并行叠回时产生相位梳状滤波，同时天然避开 6-9kHz 齿音区）
+        lo_n = max(1e-4, min(hp_hz / nyq, 0.90))
+        hi_n = max(lo_n + 0.02, min(lp_hz / nyq, 0.95))
+        sos_bp = butter(2, [lo_n, hi_n], btype="band", output="sos")
+        padlen = min(n_samples - 1, 3 * (2 * len(sos_bp) + 1))
+        branch = sosfiltfilt(sos_bp, audio.astype(np.float64), axis=0, padlen=padlen).astype(np.float32)
+
+        # 2. 1176 风格快启动重压缩（2ms 细帧包络）
+        hop = max(1, int(round(sr * 0.002)))
+        nf = max(1, n_samples // hop)
+        mono_b = branch[: nf * hop].mean(axis=1).reshape(nf, hop)
+        frame_rms = np.sqrt(np.mean(mono_b ** 2, axis=1) + 1e-12)
+        frame_db = 20.0 * np.log10(frame_rms + 1e-9)
+
+        over_db = np.maximum(0.0, frame_db - threshold_db)
+        target_gr = -over_db * (1.0 - 1.0 / ratio)
+
+        frame_ms = (hop / float(sr)) * 1000.0
+        a_c = float(np.exp(-frame_ms / attack_ms))
+        r_c = float(np.exp(-frame_ms / release_ms))
+        smooth_gr = np.zeros(nf, dtype=np.float32)
+        cur = 0.0
+        for i in range(nf):
+            x = float(target_gr[i])
+            c = a_c if x < cur else r_c
+            cur = c * cur + (1.0 - c) * x
+            smooth_gr[i] = cur
+
+        t_f = (np.arange(nf, dtype=np.float32) + 0.5) * hop
+        gr_s = np.interp(np.arange(n_samples, dtype=np.float32), t_f, smooth_gr).astype(np.float32)
+        comp_gain = (10.0 ** ((gr_s + makeup_db) / 20.0)).astype(np.float32)
+        crushed = (branch * comp_gain[:, None]).astype(np.float32)
+
+        # 3. 抗混叠超采样偶次谐波饱和（给高音长音补温暖厚度与颗粒张力）
+        if drive > 1.01 or abs(bias) > 1e-4:
+            os_fac = oversample if oversample in (1, 2, 4) else 2
+            work = resample_poly(crushed, os_fac, 1, axis=0).astype(np.float32) if os_fac > 1 else crushed
+            norm_fac = float(np.tanh(drive)) + 1e-9
+            sat = (np.tanh(work * drive + bias) - float(np.tanh(bias))) / norm_fac
+            if os_fac > 1:
+                sat = resample_poly(sat, 1, os_fac, axis=0).astype(np.float32)[:n_samples]
+            # 再次零相位低通压制饱和后溢出到 6kHz 以上的高频毛刺
+            sos_lp = butter(2, hi_n, btype="low", output="sos")
+            pad_lp = min(len(sat) - 1, 3 * (2 * len(sos_lp) + 1))
+            crushed = sosfiltfilt(sos_lp, sat.astype(np.float64), axis=0, padlen=pad_lp).astype(np.float32)
+
+        # 匹配干湿支路活跃 RMS 防止 makeup 过猛破坏电平，再按 mix 并行叠加
+        dry_rms = float(np.sqrt(np.mean(audio ** 2))) + 1e-9
+        wet_rms = float(np.sqrt(np.mean(crushed ** 2))) + 1e-9
+        if wet_rms > dry_rms * 1.6:
+            crushed = crushed * (dry_rms * 1.6 / wet_rms)
+
+        out = (audio + crushed * mix).astype(np.float32)
+        # 极轻柔防削波保护（仅在超过 0.96 时起效）
+        peak = float(np.max(np.abs(out)))
+        if peak > 0.96:
+            out = (out * (0.96 / peak)).astype(np.float32)
+
+        sf.write(str(out_wav), out, sr, subtype="FLOAT")
+        min_gr = float(np.min(smooth_gr)) if len(smooth_gr) else 0.0
+        print(
+            f"[*] [DSP: parallel_vocal_crush] {hp_hz:.0f}-{lp_hz:.0f}Hz | "
+            f"th={threshold_db:.1f}dB ratio={ratio:.1f}:1 (peak_GR={min_gr:.1f}dB) | "
+            f"drive={drive:.2f} | mix={mix:.2f}"
+        )
+        return {**inputs, "vocal_wav": out_wav}
+
+

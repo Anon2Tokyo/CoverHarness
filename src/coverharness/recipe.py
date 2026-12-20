@@ -223,6 +223,23 @@ def build_recipe_template(character: str, engine: str = "rvc_v2") -> Dict[str, A
                     },
                 },
                 {
+                    "node": "parallel_vocal_crush",
+                    "enabled": False,
+                    "params": {
+                        "hp_hz": 180.0,
+                        "lp_hz": 4500.0,
+                        "threshold_db": -24.0,
+                        "ratio": 6.0,
+                        "attack_ms": 4.0,
+                        "release_ms": 85.0,
+                        "drive": 1.75,
+                        "bias": 0.08,
+                        "oversample": 2,
+                        "makeup_db": 6.0,
+                        "mix": 0.15,
+                    },
+                },
+                {
                     "node": "stereo_delay_send",
                     "enabled": False,
                     "params": {

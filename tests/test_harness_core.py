@@ -1290,6 +1290,48 @@ def test_m6_dual_axis_phrase_routing_and_seedvc_envelope_regression(tmp_path: Pa
     assert rms_active > 0.04, f"局部段落不应被零填充中位数归零，实测 RMS={rms_active}"
 
 
+def test_m7_parallel_vocal_crush_dsp_node(tmp_path: Path):
+    sr = 44100
+    dur = 2.0
+    t = np.linspace(0.0, dur, int(sr * dur), endpoint=False, dtype=np.float32)
+    # 合成含 300Hz 胸声基频 + 8000Hz 齿音的高动态人声（前半小声，后半大声）
+    env = np.where(t < 1.0, 0.08, 0.35).astype(np.float32)
+    y = (env * np.sin(2.0 * np.pi * 300.0 * t) + 0.04 * np.sin(2.0 * np.pi * 8000.0 * t)).astype(np.float32)
+    y_st = np.stack([y, y], axis=1)
+    in_wav = tmp_path / "m7_in.wav"
+    sf.write(str(in_wav), y_st, sr, subtype="FLOAT")
+
+    ctx = JobContext(job_dir=tmp_path, ffmpeg_bin="ffmpeg", ffprobe_bin="ffprobe")
+    node = DSP_NODES.create("parallel_vocal_crush")
+
+    # 1. mix=0.0 严格透明无损
+    r0 = node.process(ctx, {"vocal_wav": in_wav, "_step_idx": 1}, {"mix": 0.0})
+    y0, _ = sf.read(str(r0["vocal_wav"]), dtype="float32")
+    assert float(np.max(np.abs(y0 - y_st))) < 1e-6
+
+    # 2. 开启并行重压 + 偶次谐波增厚：中低频厚度/RMS 显著增强，同时 600Hz 二次谐波出现且 8000Hz 齿音不放大
+    r1 = node.process(
+        ctx,
+        {"vocal_wav": in_wav, "_step_idx": 2},
+        {"hp_hz": 180.0, "lp_hz": 4500.0, "threshold_db": -26.0, "ratio": 6.0, "drive": 2.2, "bias": 0.12, "mix": 0.25},
+    )
+    y1, _ = sf.read(str(r1["vocal_wav"]), dtype="float32")
+    rms_in = float(np.sqrt(np.mean(y_st[:, 0] ** 2)))
+    rms_out = float(np.sqrt(np.mean(y1[:, 0] ** 2)))
+    assert rms_out > rms_in * 1.08, f"并行重压缩应显著增厚密度，实测 in={rms_in:.4f}, out={rms_out:.4f}"
+
+    spec_in = np.abs(np.fft.rfft(y_st[:, 0]))
+    spec_out = np.abs(np.fft.rfft(y1[:, 0]))
+    freqs = np.fft.rfftfreq(len(y), d=1.0 / sr)
+    h2_in = float(np.max(spec_in[(freqs > 580) & (freqs < 620)]))
+    h2_out = float(np.max(spec_out[(freqs > 580) & (freqs < 620)]))
+    sib_in = float(np.max(spec_in[(freqs > 7900) & (freqs < 8100)]))
+    sib_out = float(np.max(spec_out[(freqs > 7900) & (freqs < 8100)]))
+    assert h2_out > h2_in * 3.0, "应注入可见的 600Hz 偶次温暖谐波"
+    assert sib_out <= sib_in * 1.05, f"8kHz 齿音不应被并行通道放大: in={sib_in:.2f}, out={sib_out:.2f}"
+
+
+
 
 
 
