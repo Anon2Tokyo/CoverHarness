@@ -94,7 +94,19 @@ class PitchF0Auditor(AuditorPlugin):
         if int(voiced.sum()) < 10:
             return {"passed": True, "warnings": [], "metrics": {"skipped": "有效有声帧不足"}}
 
-        expected_f0 = src_f0 * (2.0 ** (pitch_semi / 12.0))
+        # 支持按段落/span_overrides 的分段目标音高校验（不再强行假设全曲单一 pitch）
+        frame_sec = 512.0 / 22050.0
+        frame_pitch = np.full(nf, float(pitch_semi), dtype=np.float32)
+        pitch_schedule = targets.get("pitch_schedule") or []
+        for item in pitch_schedule:
+            if not isinstance(item, dict):
+                continue
+            f0_i = max(0, int(round(float(item.get("start_sec", 0.0)) / frame_sec)))
+            f1_i = min(nf, int(round(float(item.get("end_sec", 0.0)) / frame_sec)))
+            if f1_i > f0_i and "pitch" in item:
+                frame_pitch[f0_i:f1_i] = float(item["pitch"])
+
+        expected_f0 = src_f0 * (2.0 ** (frame_pitch / 12.0))
         cents_err = np.zeros(nf, dtype=np.float32)
         cents_err[voiced] = 1200.0 * np.log2(np.maximum(conv_f0[voiced], 1e-3) / np.maximum(expected_f0[voiced], 1e-3))
 
@@ -105,7 +117,6 @@ class PitchF0Auditor(AuditorPlugin):
         off_pitch_pct = round(float(np.mean(abs_v_err > off_pitch_cents) * 100.0), 2)
 
         # 定位持续 >= 0.12s 的八度跳变 (>= 950 cents) 或严重跑调 (>= 150 cents) 区间
-        frame_sec = 512.0 / 22050.0
         min_frames = max(3, int(round(0.12 / frame_sec)))
         jump_mask = voiced & (np.abs(cents_err) >= 950.0)
         severe_mask = voiced & (np.abs(cents_err) >= 150.0) & (~jump_mask)

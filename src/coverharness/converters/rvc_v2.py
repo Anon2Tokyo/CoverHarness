@@ -84,6 +84,19 @@ def _run_applio_infer(
                 str(formant_timbre),
             ]
         )
+    if params.get("hop_length") is not None:
+        cmd.extend(["--hop-length", str(int(params["hop_length"]))])
+    if bool(params.get("split_audio", False)):
+        cmd.extend(["--split-audio", "True"])
+    if bool(params.get("f0_autotune", False)):
+        cmd.extend(
+            [
+                "--f0-autotune",
+                "True",
+                "--f0-autotune-strength",
+                str(float(params.get("f0_autotune_strength", 0.2))),
+            ]
+        )
 
     subprocess.run(cmd, cwd=str(APPLIO_DIR), env=os.environ.copy(), check=True)
     if not output_wav.is_file() or output_wav.stat().st_size == 0:

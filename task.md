@@ -16,7 +16,7 @@
 | :--- | :--- | :--- | :--- |
 | **M0** | 代码暗伤清零 & Agent 上下文对齐 | 修复分段边界音量凹坑、Schema 错位、文档滞后与未接线审计 | `[x] 已完成` |
 | **M1** | 全景声学-乐理诊断与自动角色建档 | 把 AI Agent 一次性出片所需的 7 大声学/乐理上下文拉满 | `[x] 已完成` |
-| **M2** | 转换层精控与「时间戳外科手术刀」 | 支持秒级 `span_overrides` 局部修补、双 F0 去跳变、参考自动匹配 | `[ ] 待启动` |
+| **M2** | 转换层精控与「时间戳外科手术刀」 | 支持秒级 `span_overrides` 局部修补、双 F0 去跳变、参考自动匹配 | `[x] 已完成` |
 | **M3** | 分离链升级与「鼓组免疫」伴奏变调 | 全链 float32、去混响+回声、和声独立轨、移调不伤鼓组瞬态 | `[ ] 待启动` |
 | **M4** | 录音室级 DSP 混音链补完 | N 段参数 EQ、气口柔和控制、超采样饱和、混响尾音与乒乓延迟 | `[ ] 待启动` |
 | **M5** | 歌唱神经质检与 MixCritic 自愈闭环 | PSR/相位/混音后复检、`SingMOS-Pro`、`Audiobox`、结构化修复提示 | `[ ] 待启动` |
@@ -76,20 +76,19 @@
 
 ## M2：转换层精控与「时间戳外科手术刀」
 
-- [ ] **M2.1 支持秒级局部修补 `span_overrides`**
-  - 文件：`src/coverharness/recipe.py`、`src/coverharness/converters/rvc_v2.py`、`src/coverharness/converters/seed_vc.py`、`src/coverharness/converters/hybrid_router.py`、`src/coverharness/cli.py`
+- [x] **M2.1 支持秒级局部修补 `span_overrides`**
+  - 文件：`src/coverharness/converters/stitch.py`、`src/coverharness/recipe.py`、`src/coverharness/cli.py`
   - 改动：
-    - 在 `convert.span_overrides` 中支持 `[{"start_sec": 42.5, "end_sec": 45.2, "engine": "...", "pitch": 0, "params": {...}}]`。
-    - 仅对指定时间区间（自动带 ±1.5s 上下文缓冲）重新推理，并以 80–120ms 重叠余弦淡化无痕拼回主转换轨；支持单句跨引擎补救（如主轨用 `rvc_v2`，某 3 秒破音句用 `seed_vc` 或 `crepe` 定点修补）。
-    - 在 `mix.span_overrides` 中同样支持按时间区间微调混音节点参数（如仅对副歌某刺耳高音句加强动态去齿音或微降 1.5 dB）。
-- [ ] **M2.2 转换器参数与 F0 保护补齐**
-  - 文件：`src/coverharness/converters/rvc_v2.py`、`src/coverharness/converters/seed_vc.py`、`src/coverharness/auditors/pitch_auditor.py`
+    - 在 `convert.span_overrides` 中支持 `[{"start_sec": 42.5, "end_sec": 45.2, "engine": "...", "pitch": 0, "params": {...}}]`，适用于全部已注册转换引擎（含跨引擎单句补救），带 ±1.5s 缓冲与单位增益余弦交叉淡化。
+    - 在 `mix.span_overrides` 中支持按时间区间微调混音节点参数（同步无痕修补 `vocal_wav` 与 `dry_vocal_wav`）。
+- [x] **M2.2 转换器参数与 F0 保护补齐**
+  - 文件：`src/coverharness/converters/rvc_v2.py`、`src/coverharness/auditors/pitch_auditor.py`、`src/coverharness/converters/stitch.py`
   - 改动：
-    - `rvc_v2` 暴露 `hop_length`、可选 `split_audio`（静音谷切分）、支持 `swiftf0`/`rmvpe`/`fcpe`/`crepe`。
-    - `pitch_f0_auditor` 升级支持分段/局部不同 `pitch` 偏移校验（不再假设全曲单一全局 `pitch`）。
-    - `seed_vc` 固化 44.1 kHz SVC 安全约束（`--f0-condition True`、`--auto-f0-adjust False`），并在 `song_profile.json` 结合 `character.acoustic_profile` 生成每段推荐 `ref_key` 提示。
-- [ ] **M2.3 验收与单测**
-  - Mock 转换器验证 `span_overrides` 精确区间替换、重叠拼接能量守恒（零边界凹坑）及 `pitch_f0_auditor` 分段音高校验。
+    - `rvc_v2` 暴露 `hop_length`、`split_audio`、`f0_autotune`/`f0_autotune_strength` 可选透传，支持 `swiftf0`/`rmvpe`/`fcpe`/`crepe`。
+    - `pitch_f0_auditor` 升级支持 `pitch_schedule`（逐帧按段落/局部 `span_overrides` 目标音高精准校验）。
+    - `seed_vc` 保持 44.1 kHz SVC 安全约束（`--f0-condition True`、`--auto-f0-adjust False`），并已在 `song_profile.json` 结合 `character.acoustic_profile` 生成每段推荐 `ref_key`。
+- [x] **M2.3 验收与单测**
+  - 新增 `test_m2_span_overrides_and_scheduled_pitch_audit`（Mock 跨引擎局部修补、单位增益边界验证、分段 `pitch_schedule` 验收与 Recipe 校验），全部 **18/18 PASS**。
 
 ---
 

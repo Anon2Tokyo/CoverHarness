@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from .character import list_characters, load_character_profile, profile_character_audio
+from .converters.stitch import apply_convert_span_overrides, build_pitch_schedule, patch_audio_span
 from .env import OUTPUT_DIR, WORKSPACE_DIR, log_banner, resolve_ffmpeg, sanitize_filename
 from .interfaces import JobContext
 from .recipe import (
@@ -216,6 +217,7 @@ def _run_vocal_audits(
     auditor_names: List[str],
     character_profile: Optional[Dict[str, Any]] = None,
     pitch: int = 0,
+    pitch_schedule: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     reports: Dict[str, Any] = {}
     all_passed = True
@@ -229,6 +231,7 @@ def _run_vocal_audits(
                 "source_wav": source_wav,
                 "character_profile": character_profile,
                 "pitch": pitch,
+                "pitch_schedule": pitch_schedule or [],
             },
         )
         reports[name] = rep
@@ -284,9 +287,19 @@ def cmd_convert(args: argparse.Namespace) -> None:
         sections=sections,
     )
 
+    # 时间戳外科手术局部修补（支持同引擎调参或跨引擎补救）
+    if conv_cfg.get("span_overrides"):
+        apply_convert_span_overrides(
+            ctx=ctx,
+            source_wav=src_for_vc,
+            base_converted_wav=out_vocal,
+            character_profile=char_profile,
+            convert_cfg=conv_cfg,
+        )
+
     if conv_cfg.get("convert_harmony") and ctx.backing_vocals_wav.is_file() and ctx.backing_vocals_wav.stat().st_size > 10000:
         print("[*] 已启用和声轨同步转换 -> converted_harmony.wav")
-        harm_cfg = {**conv_cfg, "section_overrides": {}}
+        harm_cfg = {**conv_cfg, "section_overrides": {}, "span_overrides": []}
         converter.convert(
             ctx=ctx,
             source_wav=ctx.backing_vocals_wav,
@@ -300,6 +313,7 @@ def cmd_convert(args: argparse.Namespace) -> None:
         "vocal_auditors",
         ["vocal_artifact_auditor", "vocal_roughness_auditor", "pitch_f0_auditor", "speaker_similarity_auditor"],
     )
+    pitch_schedule = build_pitch_schedule(conv_cfg, sections=sections)
     audit_summary = _run_vocal_audits(
         ctx,
         out_vocal,
@@ -307,6 +321,7 @@ def cmd_convert(args: argparse.Namespace) -> None:
         auditor_names,
         character_profile=char_profile,
         pitch=int(conv_cfg.get("pitch", 0)),
+        pitch_schedule=pitch_schedule,
     )
     log_banner(f"Stage 2 干声质检结果: {'PASS ✓' if audit_summary['passed'] else 'WARNING !'}")
     print(json.dumps(audit_summary, ensure_ascii=False, indent=2))
@@ -472,6 +487,37 @@ def cmd_mix(args: argparse.Namespace) -> None:
     else:
         final_vocal = base_vocal_out
         final_dry_vocal = base_dry_out
+
+    # 1.5 时间戳局部混音覆盖（mix.span_overrides: 针对特定单句微调去齿音/EQ/音量/混响）
+    mix_span_overrides = mix_cfg.get("span_overrides") or []
+    if mix_span_overrides:
+        import soundfile as sf
+
+        fv_y, fv_sr = sf.read(str(final_vocal), dtype="float32")
+        fd_y = None
+        if final_dry_vocal and Path(final_dry_vocal).is_file():
+            fd_y, _ = sf.read(str(final_dry_vocal), dtype="float32")
+        span_offset = 120
+        for idx_sp, sp in enumerate(mix_span_overrides):
+            if not isinstance(sp, dict) or not isinstance(sp.get("nodes"), dict):
+                continue
+            s_sec = float(sp["start_sec"])
+            e_sec = float(sp["end_sec"])
+            cf_sec = float(sp.get("crossfade_ms", 300.0)) / 1000.0
+            print(f"[*] [局部混音覆盖 #{idx_sp + 1}] {s_sec:.2f}s~{e_sec:.2f}s (cf={cf_sec * 1000:.0f}ms)")
+            sp_chain = _merge_chain_overrides(mix_cfg["vocal_chain"], sp["nodes"])
+            sp_state = _run_vocal_chain(ctx, vocal_wav, sp_chain, step_offset=span_offset)
+            span_offset += 20
+            py, _ = sf.read(str(sp_state["vocal_wav"]), dtype="float32")
+            fv_y = patch_audio_span(fv_y, py, fv_sr, s_sec, e_sec, crossfade_sec=cf_sec, patch_is_full_track=True)
+            if fd_y is not None and sp_state.get("dry_vocal_wav") and Path(sp_state["dry_vocal_wav"]).is_file():
+                pdy, _ = sf.read(str(sp_state["dry_vocal_wav"]), dtype="float32")
+                fd_y = patch_audio_span(fd_y, pdy, fv_sr, s_sec, e_sec, crossfade_sec=cf_sec, patch_is_full_track=True)
+        final_vocal = ctx.job_dir / "dsp_span_patched_vocal.wav"
+        sf.write(str(final_vocal), fv_y.astype("float32"), fv_sr, subtype="FLOAT")
+        if fd_y is not None:
+            final_dry_vocal = ctx.job_dir / "dsp_span_patched_dry_vocal.wav"
+            sf.write(str(final_dry_vocal), fd_y.astype("float32"), fv_sr, subtype="FLOAT")
 
     state: Dict[str, Any] = {
         "vocal_wav": final_vocal,

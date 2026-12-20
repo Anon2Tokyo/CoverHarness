@@ -850,6 +850,90 @@ def test_m1_profile_character_and_non_destructive_save(tmp_path: Path):
     assert args.command == "profile-character" and args.dry_run is True
 
 
+def test_m2_span_overrides_and_scheduled_pitch_audit(tmp_path: Path):
+    from coverharness.converters.stitch import (
+        apply_convert_span_overrides,
+        build_pitch_schedule,
+        patch_audio_span,
+    )
+    from coverharness.interfaces import ConverterPlugin
+
+    # 1. patch_audio_span 单位增益无凹坑 & 精准区间替换
+    sr = 44100
+    dur = 6.0
+    n = int(sr * dur)
+    t = np.linspace(0.0, dur, n, endpoint=False, dtype=np.float32)
+    base = 0.25 * np.sin(2.0 * np.pi * 300.0 * t).astype(np.float32)
+    same = patch_audio_span(base, base, sr, 2.0, 4.0, crossfade_sec=0.10, patch_is_full_track=True)
+    assert float(np.max(np.abs(same - base))) < 1e-6
+
+    # 2. 注册轻量 Mock 转换器验证 apply_convert_span_overrides 跨引擎精准修补
+    class _MockScaleConverter(ConverterPlugin):
+        description = "test mock converter"
+
+        def convert(self, ctx, source_wav, output_wav, character_profile, convert_cfg, sections=None):
+            y, s = sf.read(str(source_wav), dtype="float32")
+            gain = float((convert_cfg.get("params") or {}).get("gain", 2.0))
+            sf.write(str(output_wav), (y * gain).astype(np.float32), s, subtype="FLOAT")
+            return output_wav
+
+    CONVERTERS._items["_mock_m2_span"] = _MockScaleConverter
+    try:
+        src_p = tmp_path / "src.wav"
+        conv_p = tmp_path / "conv.wav"
+        sf.write(str(src_p), base, sr, subtype="FLOAT")
+        sf.write(str(conv_p), base, sr, subtype="FLOAT")
+        ctx = JobContext(job_dir=tmp_path, ffmpeg_bin="ffmpeg", ffprobe_bin="ffprobe")
+        conv_cfg = {
+            "engine": "_mock_m2_span",
+            "pitch": 0,
+            "params": {"gain": 1.0},
+            "span_overrides": [
+                {"start_sec": 2.0, "end_sec": 4.0, "engine": "_mock_m2_span", "pitch": 2, "params": {"gain": 2.5}, "crossfade_ms": 80, "pad_sec": 0.5}
+            ],
+        }
+        apply_convert_span_overrides(ctx, src_p, conv_p, {"character": "test"}, conv_cfg)
+        patched, _ = sf.read(str(conv_p), dtype="float32")
+        # 区间外保持 1.0x，区间内精确变为 2.5x
+        rms_outside = float(np.sqrt(np.mean(patched[: int(1.5 * sr)] ** 2)))
+        rms_inside = float(np.sqrt(np.mean(patched[int(2.4 * sr) : int(3.6 * sr)] ** 2)))
+        assert abs((rms_inside / rms_outside) - 2.5) < 0.05
+    finally:
+        CONVERTERS._items.pop("_mock_m2_span", None)
+
+    # 3. pitch_f0_auditor 支持分段/局部不同 pitch_schedule 精确验收
+    src_f = np.concatenate([
+        0.25 * np.sin(2.0 * np.pi * 220.0 * t[: int(3.0 * sr)]),
+        0.25 * np.sin(2.0 * np.pi * 220.0 * t[: int(3.0 * sr)]),
+    ]).astype(np.float32)
+    # 前 3s 升 +2 半音，后 3s 升 +5 半音
+    conv_sched = np.concatenate([
+        0.25 * np.sin(2.0 * np.pi * (220.0 * (2.0 ** (2.0 / 12.0))) * t[: int(3.0 * sr)]),
+        0.25 * np.sin(2.0 * np.pi * (220.0 * (2.0 ** (5.0 / 12.0))) * t[: int(3.0 * sr)]),
+    ]).astype(np.float32)
+    s_p = tmp_path / "f0_src.wav"
+    c_p = tmp_path / "f0_conv.wav"
+    sf.write(str(s_p), src_f, sr, subtype="FLOAT")
+    sf.write(str(c_p), conv_sched, sr, subtype="FLOAT")
+    sched = build_pitch_schedule(
+        {"engine": "rvc_v2", "pitch": 2, "params": {}, "span_overrides": [{"start_sec": 3.0, "end_sec": 6.0, "pitch": 5}]},
+    )
+    ctx = JobContext(job_dir=tmp_path, ffmpeg_bin="ffmpeg", ffprobe_bin="ffprobe")
+    rep = AUDITORS.create("pitch_f0_auditor").audit(
+        ctx, {"source_wav": s_p, "converted_wav": c_p, "pitch": 2, "pitch_schedule": sched}
+    )
+    assert rep["passed"] is True, f"分段 pitch_schedule 校验应通过，实测 {rep}"
+    assert rep["metrics"]["pitch_rmse_cents"] < 25.0
+
+    # 4. recipe 校验支持 span_overrides
+    tpl = build_recipe_template("example_vocalist", "rvc_v2")
+    tpl["convert"]["span_overrides"] = [{"start_sec": 1.0, "end_sec": 2.5, "pitch": 2, "params": {"f0_method": "crepe"}}]
+    tpl["mix"]["span_overrides"] = [{"start_sec": 1.0, "end_sec": 2.5, "nodes": {"vocal_eq_dynamics": {"presence_db": -2.0}}}]
+    validate_convert_recipe(tpl)
+    validate_mix_recipe(tpl)
+
+
+
 
 
 

@@ -42,6 +42,15 @@ def validate_convert_recipe(recipe: Dict[str, Any]) -> None:
         raise RecipeValidationError("Recipe.convert 缺少整数必填字段: pitch")
     if "params" not in convert or not isinstance(convert["params"], dict):
         raise RecipeValidationError("Recipe.convert 缺少必填参数字典: params（禁止隐式黑盒默认）")
+    span_ov = convert.get("span_overrides")
+    if span_ov is not None:
+        if not isinstance(span_ov, list):
+            raise RecipeValidationError("Recipe.convert.span_overrides 必须为区间字典列表")
+        for idx, sp in enumerate(span_ov):
+            if not isinstance(sp, dict) or "start_sec" not in sp or "end_sec" not in sp:
+                raise RecipeValidationError(f"Recipe.convert.span_overrides[{idx}] 缺少 start_sec / end_sec")
+            if float(sp["end_sec"]) <= float(sp["start_sec"]) or float(sp["start_sec"]) < 0.0:
+                raise RecipeValidationError(f"Recipe.convert.span_overrides[{idx}] 时间区间非法")
 
 
 def validate_mix_recipe(recipe: Dict[str, Any]) -> None:
@@ -57,6 +66,15 @@ def validate_mix_recipe(recipe: Dict[str, Any]) -> None:
     for req_key in ("balance", "master"):
         if not isinstance(mix.get(req_key), dict):
             raise RecipeValidationError(f"Recipe.mix 缺少必填配置对象: {req_key}")
+    mix_spans = mix.get("span_overrides")
+    if mix_spans is not None:
+        if not isinstance(mix_spans, list):
+            raise RecipeValidationError("Recipe.mix.span_overrides 必须为区间字典列表")
+        for idx, sp in enumerate(mix_spans):
+            if not isinstance(sp, dict) or "start_sec" not in sp or "end_sec" not in sp or not isinstance(sp.get("nodes"), dict):
+                raise RecipeValidationError(f"Recipe.mix.span_overrides[{idx}] 必须包含 start_sec / end_sec / nodes")
+            if float(sp["end_sec"]) <= float(sp["start_sec"]) or float(sp["start_sec"]) < 0.0:
+                raise RecipeValidationError(f"Recipe.mix.span_overrides[{idx}] 时间区间非法")
 
 
 def build_recipe_template(character: str, engine: str = "rvc_v2") -> Dict[str, Any]:
@@ -130,6 +148,7 @@ def build_recipe_template(character: str, engine: str = "rvc_v2") -> Dict[str, A
             "convert_harmony": False,
             "params": convert_params,
             "section_overrides": {},
+            "span_overrides": [],
         },
         "mix": {
             "use_pure_instrumental": False,
@@ -236,6 +255,7 @@ def build_recipe_template(character: str, engine: str = "rvc_v2") -> Dict[str, A
                 },
             ],
             "section_overrides": {},
+            "span_overrides": [],
             "balance": {
                 "vocal_gain_db": 0.5,
                 "inst_gain_db": -0.5,
