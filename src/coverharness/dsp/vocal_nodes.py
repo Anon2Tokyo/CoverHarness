@@ -1175,8 +1175,13 @@ class UnvoicedConsonantClarityNode(DspNodePlugin):
             if cand.is_file():
                 src_ref = cand
         if src_ref is None:
-            for name in ("01_lead_dry.wav", "01_lead_vocals.wav"):
-                cand = ctx.job_dir / name
+            for cand in (
+                ctx.clean_vocals_wav,
+                ctx.job_dir / "clean_vocals_for_vc.wav",
+                ctx.job_dir / "vocals.wav",
+                ctx.job_dir / "01_lead_dry.wav",
+                ctx.job_dir / "01_lead_vocals.wav",
+            ):
                 if cand.is_file() and cand.stat().st_size > 10000:
                     src_ref = cand
                     break
