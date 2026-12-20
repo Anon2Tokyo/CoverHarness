@@ -51,6 +51,75 @@ IR_PRESETS: Dict[str, Dict[str, float]] = {
 }
 
 
+def _normalize_ir_passband(
+    ir: np.ndarray,
+    sr: int,
+    lo_hz: float = 300.0,
+    hi_hz: float = 3800.0,
+) -> np.ndarray:
+    """
+    按人声核心通带 (300-3800Hz) 的均方幅频响应 |H(f)| 做 0dB 单位增益归一化。
+    避免对带通滤波后的 IR 做全频带 L2 归一化导致人声通带被错误放大 +4.5~+6dB。
+    """
+    if ir.ndim == 1:
+        ir = np.stack([ir, ir], axis=1)
+    n_samples = ir.shape[0]
+    if n_samples < 32:
+        return ir.astype(np.float32)
+
+    n_fft = 1 << int(np.ceil(np.log2(max(n_samples, 1024))))
+    freqs = np.fft.rfftfreq(n_fft, d=1.0 / float(sr))
+    nyq = sr * 0.5
+    hi_eff = min(hi_hz, nyq * 0.85)
+    lo_eff = min(lo_hz, hi_eff * 0.5)
+    mask = (freqs >= lo_eff) & (freqs <= hi_eff)
+
+    band_powers = []
+    for ch in range(ir.shape[1]):
+        H = np.abs(np.fft.rfft(ir[:, ch].astype(np.float64), n=n_fft))
+        if np.any(mask):
+            band_powers.append(float(np.mean(H[mask] ** 2)))
+        else:
+            band_powers.append(float(np.mean(H ** 2)))
+    pb_gain = float(np.sqrt(max(float(np.mean(band_powers)), 1e-12)))
+    return (ir / pb_gain).astype(np.float32)
+
+
+def _tame_ir_spectral_peaks(ir: np.ndarray, max_peak_over_local_db: float = 5.5) -> np.ndarray:
+    """
+    温和抑制合成随机噪声 IR 中的窄带随机共振尖峰（防止 Rayleigh 分布产生 +15~18dB 嗡鸣共振），
+    使用 2x 零填充 FFT 避免时域循环混叠，并在尾端施加平滑淡出窗。
+    """
+    n_samples = ir.shape[0]
+    if n_samples < 256:
+        return ir.astype(np.float32)
+
+    from scipy.ndimage import uniform_filter1d
+
+    n_fft = 1 << int(np.ceil(np.log2(n_samples * 2)))
+    max_ratio = float(10.0 ** (max_peak_over_local_db / 20.0))
+    out = np.zeros_like(ir, dtype=np.float32)
+    win_bins = max(9, min(121, n_fft // 512))
+
+    for ch in range(ir.shape[1]):
+        spec = np.fft.rfft(ir[:, ch].astype(np.float64), n=n_fft)
+        mag = np.abs(spec)
+        local_rms = np.sqrt(uniform_filter1d(mag ** 2, size=win_bins) + 1e-18)
+        cap = local_rms * max_ratio
+        # 超出局部均方根 +5.5dB 的随机尖峰做平滑软削波，保持相位完全不变
+        excess = np.maximum(mag - cap, 0.0)
+        new_mag = np.where(mag > cap, cap + local_rms * 0.35 * np.tanh(excess / (local_rms + 1e-12)), mag)
+        scale = new_mag / (mag + 1e-18)
+        y = np.fft.irfft(spec * scale, n=n_fft)[:n_samples]
+        out[:, ch] = y.astype(np.float32)
+
+    fade = min(max(64, n_samples // 20), 2205)
+    if fade > 1:
+        ramp = 0.5 * (1.0 + np.cos(np.linspace(0.0, np.pi, fade, dtype=np.float32)))
+        out[-fade:, :] *= ramp[:, None]
+    return out
+
+
 def synthesize_stereo_ir(
     preset: str = "vocal_plate",
     sr: int = 44100,
@@ -77,7 +146,6 @@ def synthesize_stereo_ir(
     env_high = np.exp(-t / max(tau_high, 1e-4)).astype(np.float32)
 
     # 软起音包络，避免与直达声重叠产生金属梳状滤波
-    early_samples = max(1, int(round(sr * float(cfg["early_ms"]) / 1000.0)))
     onset = np.minimum(1.0, t / max(float(cfg["early_ms"]) / 1000.0, 0.005)).astype(np.float32)
 
     # 生成双耳部分去相关的高斯扩散尾音
@@ -112,7 +180,9 @@ def synthesize_stereo_ir(
         if 0 <= pos_r < n_samples:
             ir[pos_r, 1] += amp * 0.95
 
-    # 整体高低切（Abbey Road 风格空间塑形）
+    # 抑制随机窄带共振尖峰，再施加 Abbey Road 高低切塑形
+    ir = _tame_ir_spectral_peaks(ir, max_peak_over_local_db=5.5)
+
     lf = float(cfg["lf_rolloff_hz"])
     hf = min(float(cfg["hf_rolloff_hz"]), nyq * 0.92)
     if 20.0 < lf < nyq * 0.5:
@@ -120,10 +190,8 @@ def synthesize_stereo_ir(
     if lf < hf < nyq * 0.95:
         ir = sosfilt(butter(2, hf / nyq, btype="low", output="sos"), ir, axis=0).astype(np.float32)
 
-    # 能量归一化（保证卷积后湿声 RMS 与输入信号同量级，wet_level 语义一致）
-    energy = float(np.sqrt(np.mean(np.sum(ir ** 2, axis=0)))) + 1e-9
-    ir = (ir / energy).astype(np.float32)
-    return ir
+    # 按人声核心通带单位增益归一化，保证 wet_level 与实际湿干比严格一致
+    return _normalize_ir_passband(ir, sr=sr, lo_hz=max(lf * 1.2, 280.0), hi_hz=min(hf * 0.8, 3800.0))
 
 
 def load_or_synthesize_ir(
@@ -146,7 +214,6 @@ def load_or_synthesize_ir(
                 ch0 = librosa.resample(ir_y[:, 0], orig_sr=ir_sr, target_sr=sr)
                 ch1 = librosa.resample(ir_y[:, 1], orig_sr=ir_sr, target_sr=sr)
                 ir_y = np.stack([ch0, ch1], axis=1).astype(np.float32)
-            energy = float(np.sqrt(np.mean(np.sum(ir_y ** 2, axis=0)))) + 1e-9
-            return (ir_y / energy).astype(np.float32), f"file:{p.name}"
+            return _normalize_ir_passband(ir_y, sr=sr), f"file:{p.name}"
 
     return synthesize_stereo_ir(preset=ir_preset, sr=sr, rt60_override=rt60_override), f"preset:{ir_preset}"

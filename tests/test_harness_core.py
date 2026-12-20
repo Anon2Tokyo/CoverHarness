@@ -460,3 +460,119 @@ def test_v22_dsp_and_auditor_bugfixes(tmp_path: Path):
     assert float(np.sqrt(np.mean(der_after[int(2.6 * sr) : int(3.7 * sr)] ** 2))) > 0.12
 
 
+def test_v23_reverb_passband_norm_linear_master_and_mix_audit(tmp_path: Path):
+    import math
+    from coverharness.dsp.ir_bank import synthesize_stereo_ir
+    from coverharness.env import resolve_ffmpeg
+
+    sr = 44100
+    ffmpeg_bin, ffprobe_bin = resolve_ffmpeg()
+    ctx = JobContext(job_dir=tmp_path, ffmpeg_bin=ffmpeg_bin, ffprobe_bin=ffprobe_bin)
+
+    # 1. IR 通带 0dB 单位增益归一化 + 随机窄带共振峰抑制
+    for preset, rt60 in (("studio_hall", 2.2), ("warm_chamber", 1.8), ("vocal_plate", 1.35)):
+        ir = synthesize_stereo_ir(preset=preset, sr=sr, rt60_override=rt60)
+        n_fft = 1 << int(math.ceil(math.log2(len(ir))))
+        H = np.abs(np.fft.rfft(ir[:, 0], n=n_fft))
+        freqs = np.fft.rfftfreq(n_fft, d=1.0 / sr)
+        pb = (freqs >= 350.0) & (freqs <= 3500.0)
+        pb_db = 20.0 * math.log10(math.sqrt(float(np.mean(H[pb] ** 2))) + 1e-12)
+        peak_db = 20.0 * math.log10(float(np.max(H[pb])) + 1e-12)
+        assert abs(pb_db) < 1.2, f"{preset} 通带增益应接近 0dB，实测 {pb_db:+.2f}dB"
+        assert peak_db < 13.0, f"{preset} 窄带随机共振峰应被有效抑制，实测 {peak_db:+.2f}dB"
+
+    # 2. StudioReverbSendNode: wet_level 语义稳定、wet_mid_cut 生效且透传 dry_vocal_wav
+    t = np.linspace(0.0, 2.5, int(sr * 2.5), endpoint=False, dtype=np.float32)
+    rng = np.random.default_rng(7)
+    # 模拟宽带人声谐波簇（300Hz-2500Hz）
+    sig = sum((0.06 / k) * np.sin(2 * np.pi * (280.0 * k) * t) for k in range(1, 8)).astype(np.float32)
+    sig[: int(0.3 * sr)] = 0.0
+    sig[int(1.6 * sr) :] = 0.0
+    dry_wav = tmp_path / "dry_voc.wav"
+    sf.write(str(dry_wav), np.stack([sig, sig], axis=1), sr, subtype="FLOAT")
+
+    rev_state_nomid = DSP_NODES.create("studio_reverb_send").process(
+        ctx,
+        {"vocal_wav": dry_wav, "_step_idx": 4},
+        {
+            "engine": "convolution",
+            "ir_preset": "warm_chamber",
+            "rt60_sec": 1.8,
+            "wet_level": 0.25,
+            "pre_delay_ms": 30.0,
+            "wet_mid_cut_db": 0.0,
+            "duck_enabled": True,
+            "duck_depth_db": 2.5,
+        },
+    )
+    rev_state = DSP_NODES.create("studio_reverb_send").process(
+        ctx,
+        {"vocal_wav": dry_wav, "_step_idx": 5},
+        {
+            "engine": "convolution",
+            "ir_preset": "warm_chamber",
+            "rt60_sec": 1.8,
+            "wet_level": 0.25,
+            "pre_delay_ms": 30.0,
+            "wet_mid_cut_db": 3.0,
+            "duck_enabled": True,
+            "duck_depth_db": 2.5,
+        },
+    )
+    assert Path(rev_state["dry_vocal_wav"]) == dry_wav
+    y_rev_nm, _ = sf.read(str(rev_state_nomid["vocal_wav"]), dtype="float32")
+    y_rev, _ = sf.read(str(rev_state["vocal_wav"]), dtype="float32")
+    y_dry, _ = sf.read(str(dry_wav), dtype="float32")
+    wet_nm = y_rev_nm - y_dry
+    wet_only = y_rev - y_dry
+    wd_db = 20.0 * math.log10(
+        (float(np.sqrt(np.mean(wet_only ** 2))) + 1e-9) / (float(np.sqrt(np.mean(y_dry ** 2))) + 1e-9)
+    )
+    assert -18.0 <= wd_db <= -10.0, f"wet=0.25 + duck 时实测 W/D 应在 [-18, -10]dB，实测 {wd_db:+.2f}dB"
+    sm_nm = float(np.sqrt(np.mean((0.5 * (wet_nm[:, 0] - wet_nm[:, 1])) ** 2))) / (
+        float(np.sqrt(np.mean((0.5 * (wet_nm[:, 0] + wet_nm[:, 1])) ** 2))) + 1e-9
+    )
+    sm_cut = float(np.sqrt(np.mean((0.5 * (wet_only[:, 0] - wet_only[:, 1])) ** 2))) / (
+        float(np.sqrt(np.mean((0.5 * (wet_only[:, 0] + wet_only[:, 1])) ** 2))) + 1e-9
+    )
+    assert sm_cut > sm_nm * 1.35, f"wet_mid_cut_db=3.0 应显著提高湿声 Side/Mid 比: {sm_nm:.3f} -> {sm_cut:.3f}"
+
+    # 3. TwoPassLoudnormNode 纯线性真峰值模式：高动态音频（轻主歌 -> 强高潮）不得发生动态倒挂
+    dur_dyn = 16.0
+    t_d = np.linspace(0.0, dur_dyn, int(sr * dur_dyn), endpoint=False, dtype=np.float32)
+    half = len(t_d) // 2
+    dyn = np.zeros_like(t_d)
+    # 前 8s 轻唱 (-24dBFS)，后 8s 强爆发 (含接近 0dBFS 瞬态，过去必然触发 loudnorm dynamic 回退)
+    dyn[:half] = 0.06 * np.sin(2 * np.pi * 440.0 * t_d[:half]) + 0.015 * rng.standard_normal(half).astype(np.float32)
+    dyn[half:] = 0.72 * np.sin(2 * np.pi * 440.0 * t_d[half:]) + 0.25 * np.sin(2 * np.pi * 880.0 * t_d[half:])
+    pre_wav = tmp_path / "dyn_pre.wav"
+    sf.write(str(pre_wav), np.stack([dyn, dyn], axis=1), sr, subtype="FLOAT")
+
+    out_mp3 = tmp_path / "dyn_master.mp3"
+    DSP_NODES.create("two_pass_loudnorm").process(
+        ctx,
+        {"pre_master_wav": pre_wav, "output_mp3": out_mp3},
+        {"target_lufs": -14.0, "target_tp": -1.0, "target_lra": 14.0, "export_flac": True},
+    )
+    out_flac = out_mp3.with_suffix(".flac")
+    assert out_mp3.is_file() and out_flac.is_file()
+    ym, _ = sf.read(str(out_flac), dtype="float32")
+    ym_m = ym.mean(axis=1)
+    in_contrast = 20.0 * math.log10(float(np.sqrt(np.mean(dyn[half:] ** 2))) / float(np.sqrt(np.mean(dyn[:half] ** 2))))
+    out_contrast = 20.0 * math.log10(float(np.sqrt(np.mean(ym_m[half:] ** 2))) / float(np.sqrt(np.mean(ym_m[:half] ** 2))))
+    assert abs(out_contrast - in_contrast) < 1.8, (
+        f"纯线性母带应完整保留主副歌动态落差: in={in_contrast:.2f}dB vs out={out_contrast:.2f}dB"
+    )
+
+    # 4. MixReferenceAuditor 应抓出过湿混响告警
+    too_wet_wav = tmp_path / "too_wet_voc.wav"
+    sf.write(str(too_wet_wav), y_dry + (y_dry * 0.75), sr, subtype="FLOAT")
+    rep_wet = AUDITORS.create("mix_reference_auditor").audit(
+        ctx,
+        {"mix_path": out_mp3, "eval_wav": out_flac, "vocal_wav": too_wet_wav, "dry_vocal_wav": dry_wav},
+    )
+    assert rep_wet["metrics"]["reverb_wet_dry_db"] > -6.5
+    assert any("混响" in w for w in rep_wet["warnings"])
+
+
+

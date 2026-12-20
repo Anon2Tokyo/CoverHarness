@@ -202,9 +202,32 @@ class SidechainMixNode(DspNodePlugin):
 
 @DSP_NODES.register("two_pass_loudnorm")
 class TwoPassLoudnormNode(DspNodePlugin):
-    """EBU R128 两遍线性响度母带导出（320kbps MP3 + 可选 24-bit FLAC）"""
+    """EBU R128 纯线性响度母带 + 4x 过采样真峰值透明限幅（彻底杜绝 FFmpeg loudnorm 静默回退 dynamic AGC 破坏动态）"""
 
-    description = "EBU R128 两遍线性响度标准化与 MP3/FLAC 母带导出"
+    description = "EBU R128 纯线性响度标准化 + 4x 过采样真峰值限幅与 MP3/FLAC 母带导出"
+
+    @staticmethod
+    def _measure_lufs(ffmpeg_bin: str, in_wav: Path, af: str) -> Optional[Dict[str, Any]]:
+        res = subprocess.run(
+            [
+                ffmpeg_bin,
+                "-hide_banner",
+                "-i",
+                str(in_wav),
+                "-af",
+                af,
+                "-f",
+                "null",
+                "-",
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=True,
+        )
+        m = re.search(r"\{[^{}]*\"input_i\"[^{}]*\}", res.stderr or "", flags=re.DOTALL)
+        return json.loads(m.group(0)) if m else None
 
     def process(self, ctx: JobContext, inputs: Dict[str, Any], params: Dict[str, Any]) -> Dict[str, Any]:
         raw_mix_wav = Path(inputs["pre_master_wav"])
@@ -213,8 +236,9 @@ class TwoPassLoudnormNode(DspNodePlugin):
 
         target_i = float(params.get("target_lufs", -14.0))
         target_tp = float(params.get("target_tp", -1.0))
-        target_lra = float(params.get("target_lra", 9.0))
+        target_lra = float(params.get("target_lra", 14.0))
         export_flac = bool(params.get("export_flac", True))
+        master_mode = str(params.get("mode", "linear_true_peak")).lower().strip()
         glue_enabled = bool(params.get("glue_comp_enabled", False))
         glue_prefix = ""
         if glue_enabled:
@@ -228,40 +252,59 @@ class TwoPassLoudnormNode(DspNodePlugin):
                 f"attack={g_atk:.1f}:release={g_rel:.1f}:makeup={g_mk:.2f}dB:knee=4,"
             )
 
-        res = subprocess.run(
-            [
-                ctx.ffmpeg_bin,
-                "-hide_banner",
-                "-i",
-                str(raw_mix_wav),
-                "-af",
-                f"{glue_prefix}loudnorm=I={target_i}:TP={target_tp}:LRA={target_lra}:print_format=json",
-                "-f",
-                "null",
-                "-",
-            ],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            check=True,
+        st = self._measure_lufs(
+            ctx.ffmpeg_bin,
+            raw_mix_wav,
+            f"{glue_prefix}loudnorm=I={target_i}:TP={target_tp}:LRA={max(target_lra, 20.0)}:print_format=json",
         )
-        m = re.search(r"\{[^{}]*\"input_i\"[^{}]*\}", res.stderr or "", flags=re.DOTALL)
-        if m:
-            st = json.loads(m.group(0))
+        glue_str = f" | glue=on(ratio={params.get('glue_ratio', 1.6)})" if glue_enabled else ""
+        if st and master_mode == "linear_true_peak":
+            in_i = float(st["input_i"])
+            in_tp = float(st["input_tp"])
+            gain_db = float(target_i - in_i)
+            # 留 0.15 dB 余量应对 MP3 编码器的微弱滤波过冲，确保成品真峰值严格 <= target_tp
+            tp_limit_lin = min(0.99, max(0.1, float(10.0 ** ((target_tp - 0.15) / 20.0))))
+
+            def _build_linear_chain(g_db: float) -> str:
+                return (
+                    f"{glue_prefix}volume={g_db:+.3f}dB,"
+                    f"aresample=176400,"
+                    f"alimiter=limit={tp_limit_lin:.5f}:attack=1.5:release=60:level=disabled,"
+                    f"aresample=44100"
+                )
+
+            ln_filter = _build_linear_chain(gain_db)
+            # 若线性抬升后峰值超出限幅器阈值较多，做一次快速响度闭环补偿（仍保持纯线性增益，零动态倒挂）
+            if in_tp + gain_db > target_tp + 0.5:
+                st2 = self._measure_lufs(
+                    ctx.ffmpeg_bin,
+                    raw_mix_wav,
+                    f"{ln_filter},loudnorm=I={target_i}:TP={target_tp}:LRA=20:print_format=json",
+                )
+                if st2:
+                    post_i = float(st2["input_i"])
+                    corr = float(max(-1.5, min(1.5, target_i - post_i)))
+                    if abs(corr) >= 0.25:
+                        gain_db += corr
+                        ln_filter = _build_linear_chain(gain_db)
+            print(
+                f"[*] [DSP: two_pass_loudnorm] linear_true_peak | input_I={in_i:.2f} LUFS (TP={in_tp:.2f}) | "
+                f"gain={gain_db:+.2f}dB -> target={target_i} LUFS / {target_tp} dBTP{glue_str}"
+            )
+        elif st:
+            eff_lra = max(target_lra, float(st["input_lra"]) + 1.0)
             ln_filter = (
-                f"{glue_prefix}loudnorm=I={target_i}:TP={target_tp}:LRA={target_lra}:"
+                f"{glue_prefix}loudnorm=I={target_i}:TP={target_tp}:LRA={eff_lra:.1f}:"
                 f"measured_I={st['input_i']}:measured_TP={st['input_tp']}:"
                 f"measured_LRA={st['input_lra']}:measured_thresh={st['input_thresh']}:"
                 f"offset={st['target_offset']}:linear=true"
             )
-            glue_str = f" | glue=on(ratio={params.get('glue_ratio', 1.6)})" if glue_enabled else ""
             print(
-                f"[*] [DSP: two_pass_loudnorm] input_I={st['input_i']} LUFS -> "
-                f"target={target_i} LUFS / {target_tp} dBTP{glue_str}"
+                f"[*] [DSP: two_pass_loudnorm] ffmpeg_loudnorm | input_I={st['input_i']} LUFS -> "
+                f"target={target_i} LUFS / {target_tp} dBTP (LRA={eff_lra:.1f}){glue_str}"
             )
         else:
-            ln_filter = f"{glue_prefix}loudnorm=I={target_i}:TP={target_tp}:LRA={target_lra}"
+            ln_filter = f"{glue_prefix}loudnorm=I={target_i}:TP={target_tp}:LRA={max(target_lra, 14.0)}"
 
         subprocess.run(
             [
@@ -365,31 +408,59 @@ class SectionViMatcherNode(DspNodePlugin):
 
         brightness_offset_db = float(params.get("brightness_offset_db", 0.0))
         max_adj_db = abs(float(params.get("max_adj_db", 3.5)))
+        match_wet_ref = bool(params.get("match_wet_reference", True))
+        max_window_sec = max(8.0, float(params.get("max_window_sec", 25.0)))
 
         voc_y, sr = sf.read(str(voc_wav), dtype="float32")
         orig_v, ov_sr = sf.read(str(ctx.clean_vocals_wav), dtype="float32")
         inst_y, isr = sf.read(str(inst_wav), dtype="float32")
+        orig_inst_path = ctx.instrumental_base_wav if ctx.instrumental_base_wav.is_file() else inst_wav
+        orig_i, oisr = sf.read(str(orig_inst_path), dtype="float32")
         if voc_y.ndim == 1:
             voc_y = np.stack([voc_y, voc_y], axis=1)
         vm = voc_y.mean(axis=1)
         ovm = orig_v.mean(axis=1) if orig_v.ndim > 1 else orig_v
+        if match_wet_ref and ctx.reverb_tail_wav.is_file():
+            rev_y, rsr = sf.read(str(ctx.reverb_tail_wav), dtype="float32")
+            rm = rev_y.mean(axis=1) if rev_y.ndim > 1 else rev_y
+            if rsr == ov_sr:
+                nr = min(len(ovm), len(rm))
+                ovm = ovm.copy()
+                ovm[:nr] = ovm[:nr] + rm[:nr]
         im = inst_y.mean(axis=1) if inst_y.ndim > 1 else inst_y
+        oim = orig_i.mean(axis=1) if orig_i.ndim > 1 else orig_i
+
+        # 超长段落自动细分为 15-25s 子窗口，平滑贴合长副歌/过渡段的动态层次
+        sub_spans = []
+        for sec in sections:
+            t0 = float(sec["start_sec"])
+            t1 = float(sec["end_sec"])
+            dur_s = t1 - t0
+            if dur_s <= max_window_sec * 1.4:
+                sub_spans.append((t0, t1))
+            else:
+                n_sub = max(2, int(round(dur_s / max_window_sec)))
+                step_s = dur_s / n_sub
+                for k in range(n_sub):
+                    sub_spans.append((t0 + k * step_s, t0 + (k + 1) * step_s))
 
         n_samples = len(vm)
         gain_db_curve = np.zeros(n_samples, dtype=np.float32)
-        for sec in sections:
-            s0 = max(0, int(round(float(sec["start_sec"]) * sr)))
-            s1 = min(n_samples, int(round(float(sec["end_sec"]) * sr)))
+        for t0, t1 in sub_spans:
+            s0 = max(0, int(round(t0 * sr)))
+            s1 = min(n_samples, int(round(t1 * sr)))
             if s1 - s0 < int(sr * 0.4):
                 continue
-            ov0, ov1 = min(len(ovm), int(round(float(sec["start_sec"]) * ov_sr))), min(len(ovm), int(round(float(sec["end_sec"]) * ov_sr)))
-            i0, i1 = min(len(im), int(round(float(sec["start_sec"]) * isr))), min(len(im), int(round(float(sec["end_sec"]) * isr)))
-            if ov1 - ov0 < 512 or i1 - i0 < 512:
+            ov0, ov1 = min(len(ovm), int(round(t0 * ov_sr))), min(len(ovm), int(round(t1 * ov_sr)))
+            i0, i1 = min(len(im), int(round(t0 * isr))), min(len(im), int(round(t1 * isr)))
+            oi0, oi1 = min(len(oim), int(round(t0 * oisr))), min(len(oim), int(round(t1 * oisr)))
+            if ov1 - ov0 < 512 or i1 - i0 < 512 or oi1 - oi0 < 512:
                 continue
             # 仅在原唱活跃帧上计算 V/I 比，避免长休止或混响尾拉偏段落响度估计
             ov_seg = ovm[ov0:ov1]
             v_seg = vm[s0:s1]
             i_seg = im[i0:i1]
+            oi_seg = oim[oi0:oi1]
             hop_ov = max(1, int(ov_sr * 0.02))
             nf_ov = len(ov_seg) // hop_ov
             used_active = False
@@ -400,31 +471,50 @@ class SectionViMatcherNode(DspNodePlugin):
                 if int(act.sum()) >= 5:
                     hop_v = max(1, len(v_seg) // nf_ov)
                     hop_i = max(1, len(i_seg) // nf_ov)
-                    if nf_ov * hop_v <= len(v_seg) and nf_ov * hop_i <= len(i_seg):
+                    hop_oi = max(1, len(oi_seg) // nf_ov)
+                    if (
+                        nf_ov * hop_v <= len(v_seg)
+                        and nf_ov * hop_i <= len(i_seg)
+                        and nf_ov * hop_oi <= len(oi_seg)
+                    ):
                         ov_act = ov_f[act].ravel()
                         v_act = v_seg[: nf_ov * hop_v].reshape(nf_ov, hop_v)[act].ravel()
                         i_act = i_seg[: nf_ov * hop_i].reshape(nf_ov, hop_i)[act].ravel()
-                        orig_vi = _k_weighted_rms_db(ov_act, ov_sr) - _k_weighted_rms_db(i_act, isr)
+                        oi_act = oi_seg[: nf_ov * hop_oi].reshape(nf_ov, hop_oi)[act].ravel()
+                        orig_vi = _k_weighted_rms_db(ov_act, ov_sr) - _k_weighted_rms_db(oi_act, oisr)
                         curr_vi = _k_weighted_rms_db(v_act, sr) - _k_weighted_rms_db(i_act, isr)
                         used_active = True
             if not used_active:
-                orig_vi = _k_weighted_rms_db(ov_seg, ov_sr) - _k_weighted_rms_db(i_seg, isr)
+                orig_vi = _k_weighted_rms_db(ov_seg, ov_sr) - _k_weighted_rms_db(oi_seg, oisr)
                 curr_vi = _k_weighted_rms_db(v_seg, sr) - _k_weighted_rms_db(i_seg, isr)
             delta = float(np.clip((orig_vi + brightness_offset_db) - curr_vi, -max_adj_db, max_adj_db))
             gain_db_curve[s0:s1] = delta
 
-        # 1.2s 平滑过渡防止段落边界跳变
+        # 1.5s 平滑过渡防止段落边界跳变
         from scipy.ndimage import uniform_filter1d
 
-        smooth_db = uniform_filter1d(gain_db_curve, size=max(1, int(sr * 1.2)))
+        smooth_db = uniform_filter1d(gain_db_curve, size=max(1, int(sr * 1.5)))
         gain_lin = (10.0 ** (smooth_db / 20.0)).astype(np.float32)
         out = (voc_y * gain_lin[:, None]).astype(np.float32)
         sf.write(str(out_wav), out, sr, subtype="FLOAT")
+        # 同步将相同的平滑增益包络应用到 dry_vocal_wav（若存在），保持干湿参考一致供混响门禁审计
+        out_state = {**inputs, "vocal_wav": out_wav}
+        if inputs.get("dry_vocal_wav") and Path(inputs["dry_vocal_wav"]).is_file():
+            dry_y, dsr = sf.read(str(inputs["dry_vocal_wav"]), dtype="float32")
+            if dsr == sr and len(dry_y) > 0:
+                if dry_y.ndim == 1:
+                    dry_y = np.stack([dry_y, dry_y], axis=1)
+                nd = min(len(dry_y), len(gain_lin))
+                dry_matched = ctx.job_dir / f"dsp_{inputs.get('_step_idx', 0):02d}_vi_match_dry.wav"
+                dry_out = dry_y.copy()
+                dry_out[:nd] = (dry_y[:nd] * gain_lin[:nd, None]).astype(np.float32)
+                sf.write(str(dry_matched), dry_out, sr, subtype="FLOAT")
+                out_state["dry_vocal_wav"] = dry_matched
         print(
-            f"[*] [DSP: section_vi_matcher] sections={len(sections)} | "
-            f"offset={brightness_offset_db:+.1f}dB | max_adj=±{max_adj_db:.1f}dB"
+            f"[*] [DSP: section_vi_matcher] spans={len(sub_spans)} | "
+            f"offset={brightness_offset_db:+.1f}dB | max_adj=±{max_adj_db:.1f}dB | wet_ref={match_wet_ref}"
         )
-        return {**inputs, "vocal_wav": out_wav}
+        return out_state
 
 
 @DSP_NODES.register("spectral_pocket_mix")

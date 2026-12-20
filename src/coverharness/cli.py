@@ -244,7 +244,7 @@ def _run_vocal_chain(
     vocal_wav: Path,
     chain_cfg: List[Dict[str, Any]],
     step_offset: int = 0,
-) -> Path:
+) -> Dict[str, Any]:
     state: Dict[str, Any] = {"vocal_wav": vocal_wav}
     for idx, node_cfg in enumerate(chain_cfg):
         if not node_cfg.get("enabled", True):
@@ -253,7 +253,7 @@ def _run_vocal_chain(
         node = DSP_NODES.create(node_cfg["node"])
         state["_step_idx"] = step_offset + idx + 1
         state = node.process(ctx, state, node_cfg.get("params", {}))
-    return Path(state["vocal_wav"])
+    return state
 
 
 def _merge_chain_overrides(
@@ -356,7 +356,11 @@ def cmd_mix(args: argparse.Namespace) -> None:
     log_banner("Stage 3 [声明式 DSP 混音与母带导出]")
 
     # 1. 顺序执行 recipe.mix.vocal_chain（支持 mix.section_overrides 分段混音 + 1.5s 余弦交叉淡化）
-    base_vocal_out = _run_vocal_chain(ctx, vocal_wav, mix_cfg["vocal_chain"], step_offset=0)
+    base_chain_state = _run_vocal_chain(ctx, vocal_wav, mix_cfg["vocal_chain"], step_offset=0)
+    base_vocal_out = Path(base_chain_state["vocal_wav"])
+    base_dry_out: Optional[Path] = (
+        Path(base_chain_state["dry_vocal_wav"]) if base_chain_state.get("dry_vocal_wav") else None
+    )
     mix_overrides = mix_cfg.get("section_overrides") or {}
     sections: List[Dict[str, Any]] = []
     if mix_overrides and ctx.song_profile_path.is_file():
@@ -366,24 +370,42 @@ def cmd_mix(args: argparse.Namespace) -> None:
     if mix_overrides and sections:
         active_types = {s.get("type") for s in sections}
         override_wavs: Dict[str, Path] = {}
+        override_dry_wavs: Dict[str, Path] = {}
         offset = 20
         for st, node_ov in mix_overrides.items():
             if st not in active_types or not isinstance(node_ov, dict):
                 continue
             print(f"[*] [分段混音覆盖: {st}]")
             ov_chain = _merge_chain_overrides(mix_cfg["vocal_chain"], node_ov)
-            override_wavs[st] = _run_vocal_chain(ctx, vocal_wav, ov_chain, step_offset=offset)
+            ov_state = _run_vocal_chain(ctx, vocal_wav, ov_chain, step_offset=offset)
+            override_wavs[st] = Path(ov_state["vocal_wav"])
+            if ov_state.get("dry_vocal_wav"):
+                override_dry_wavs[st] = Path(ov_state["dry_vocal_wav"])
             offset += 20
         if override_wavs:
             blended_vocal = ctx.job_dir / "dsp_section_blended_vocal.wav"
             final_vocal = _crossfade_vocal_sections(base_vocal_out, override_wavs, sections, blended_vocal)
+            if base_dry_out and override_dry_wavs:
+                blended_dry = ctx.job_dir / "dsp_section_blended_dry_vocal.wav"
+                final_dry_vocal: Optional[Path] = _crossfade_vocal_sections(
+                    base_dry_out, override_dry_wavs, sections, blended_dry
+                )
+            else:
+                final_dry_vocal = base_dry_out
             print(f"[*] [分段混音拼接] 已完成 {list(override_wavs.keys())} 1.5s 平滑交叉淡化")
         else:
             final_vocal = base_vocal_out
+            final_dry_vocal = base_dry_out
     else:
         final_vocal = base_vocal_out
+        final_dry_vocal = base_dry_out
 
-    state: Dict[str, Any] = {"vocal_wav": final_vocal, "inst_wav": inst_wav, "harmony_wav": harmony_wav}
+    state: Dict[str, Any] = {
+        "vocal_wav": final_vocal,
+        "dry_vocal_wav": final_dry_vocal,
+        "inst_wav": inst_wav,
+        "harmony_wav": harmony_wav,
+    }
 
     # 2. 伴奏无损变调
     inst_pitch = int(conv_cfg.get("inst_pitch", 0))
@@ -422,7 +444,7 @@ def cmd_mix(args: argparse.Namespace) -> None:
     if output_flac and Path(output_flac).is_file():
         print(f"[✓] 无损母带导出: {output_flac} ({Path(output_flac).stat().st_size / (1024*1024):.2f} MB)")
 
-    # 5. 自动触发成品验收门禁
+    # 5. 自动触发成品验收门禁（绝不拿 pre_master_wav 冒充最终成品）
     auditor_names = recipe.get("audit", {}).get("mix_auditors", ["mix_reference_auditor"])
     reports: Dict[str, Any] = {}
     all_passed = True
@@ -431,7 +453,15 @@ def cmd_mix(args: argparse.Namespace) -> None:
         auditor = AUDITORS.create(name)
         rep = auditor.audit(
             ctx,
-            {"mix_path": output_mp3, "eval_wav": output_flac or state.get("pre_master_wav")},
+            {
+                "mix_path": output_mp3,
+                "eval_wav": output_flac if (output_flac and Path(output_flac).is_file()) else None,
+                "vocal_wav": state.get("vocal_wav"),
+                "dry_vocal_wav": state.get("dry_vocal_wav"),
+                "inst_wav": state.get("inst_wav"),
+                "vocal_gain_db": float(balance_cfg.get("vocal_gain_db", 0.0)),
+                "inst_gain_db": float(balance_cfg.get("inst_gain_db", 0.0)),
+            },
             params={"target_lufs": master_cfg.get("target_lufs", -14.0), "target_tp": master_cfg.get("target_tp", -1.0)},
         )
         reports[name] = rep

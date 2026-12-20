@@ -51,7 +51,7 @@ def _apply_wet_ducking(
     """以干声包络侧链柔和闪避湿声（发声时压低湿声保清晰度，句尾停顿瞬间空间尾音浮出）。"""
     import numpy as np
 
-    depth_db = max(0.0, min(float(duck_depth_db), 6.0))
+    depth_db = max(0.0, min(float(duck_depth_db), 8.0))
     if depth_db <= 0.05:
         return wet_ch_first
 
@@ -312,7 +312,11 @@ class StudioReverbSendNode(DspNodePlugin):
         wet_level = float(params.get("wet_level", 0.18))
         if wet_level <= 0.001:
             shutil.copy2(in_wav, out_wav)
-            return {**inputs, "vocal_wav": out_wav}
+            return {
+            **inputs,
+            "dry_vocal_wav": inputs.get("dry_vocal_wav") or in_wav,
+            "vocal_wav": out_wav,
+        }
 
         engine = str(params.get("engine", "convolution" if (params.get("ir_preset") or params.get("ir_path")) else "algorithmic")).lower()
         pre_delay_ms = _resolve_bpm_ms(ctx, params.get("pre_delay_ms", 30.0), default_ms=30.0)
@@ -322,6 +326,7 @@ class StudioReverbSendNode(DspNodePlugin):
         duck_depth_db = float(params.get("duck_depth_db", 2.5))
         duck_atk_ms = float(params.get("duck_attack_ms", 15.0))
         duck_rel_ms = float(params.get("duck_release_ms", 220.0))
+        wet_mid_cut_db = max(0.0, min(float(params.get("wet_mid_cut_db", 2.0)), 9.0))
 
         audio, sr = sf.read(str(in_wav), dtype="float32")
         if audio.ndim == 1:
@@ -355,15 +360,31 @@ class StudioReverbSendNode(DspNodePlugin):
             room_size = float(params.get("room_size", 0.62))
             damping = float(params.get("damping", 0.65))
             width = float(params.get("width", 0.88))
-            board = Pedalboard(
+            pre_board = Pedalboard(
                 [
                     HighpassFilter(cutoff_frequency_hz=hp_hz),
                     LowpassFilter(cutoff_frequency_hz=lp_hz),
+                ]
+            )
+            send_sig = pre_board(ch_first, sr)
+            rev_board = Pedalboard(
+                [
                     Reverb(room_size=room_size, damping=damping, wet_level=1.0, dry_level=0.0, width=width),
                 ]
             )
-            wet = board(ch_first, sr)
+            wet = rev_board(send_sig, sr)
+            # Freeverb 稳态积分增益随 room_size 增大显著高于 1.0，校准基准 RMS 防止湿声失控
+            s_rms = float(np.sqrt(np.mean(send_sig ** 2))) + 1e-9
+            w_rms = float(np.sqrt(np.mean(wet ** 2))) + 1e-9
+            if w_rms > s_rms * 1.05:
+                wet = (wet * (s_rms / w_rms)).astype(np.float32)
             mode_info = f"algo(room={room_size:.2f},damp={damping:.2f})"
+
+        # M/S 湿声塑形：衰减正中 Mid 湿声为居中干声让位，保留两侧立体声空间包围感
+        if wet_mid_cut_db > 0.05 and wet.shape[0] >= 2:
+            w_mid = 0.5 * (wet[0] + wet[1]) * float(10.0 ** (-wet_mid_cut_db / 20.0))
+            w_side = 0.5 * (wet[0] - wet[1])
+            wet = np.stack([w_mid + w_side, w_mid - w_side], axis=0).astype(np.float32)
 
         delay_samples = max(0, int(round(sr * pre_delay_ms / 1000.0)))
         if 0 < delay_samples < wet.shape[1]:
@@ -382,14 +403,24 @@ class StudioReverbSendNode(DspNodePlugin):
                 release_ms=duck_rel_ms,
             )
 
-        mixed = (ch_first + wet_delayed * wet_level).T.astype(np.float32)
+        scaled_wet = wet_delayed * wet_level
+        dry_rms_all = float(np.sqrt(np.mean(ch_first ** 2))) + 1e-9
+        wet_rms_all = float(np.sqrt(np.mean(scaled_wet ** 2))) + 1e-9
+        actual_wd_db = float(20.0 * np.log10(wet_rms_all / dry_rms_all))
+
+        mixed = (ch_first + scaled_wet).T.astype(np.float32)
         sf.write(str(out_wav), mixed, sr, subtype="FLOAT")
         duck_str = f" | duck=-{duck_depth_db:.1f}dB" if duck_enabled else ""
+        mid_str = f" | wet_mid=-{wet_mid_cut_db:.1f}dB" if wet_mid_cut_db > 0.05 else ""
         print(
-            f"[*] [DSP: studio_reverb_send] {mode_info} | wet={wet_level:.2f} | "
-            f"predelay={pre_delay_ms:.0f}ms | {hp_hz:.0f}-{lp_hz:.0f}Hz{duck_str}"
+            f"[*] [DSP: studio_reverb_send] {mode_info} | wet={wet_level:.2f} (actual W/D={actual_wd_db:+.1f}dB) | "
+            f"predelay={pre_delay_ms:.0f}ms | {hp_hz:.0f}-{lp_hz:.0f}Hz{mid_str}{duck_str}"
         )
-        return {**inputs, "vocal_wav": out_wav}
+        return {
+            **inputs,
+            "dry_vocal_wav": inputs.get("dry_vocal_wav") or in_wav,
+            "vocal_wav": out_wav,
+        }
 
 
 @DSP_NODES.register("tube_warmth")
@@ -456,7 +487,11 @@ class StereoDelaySendNode(DspNodePlugin):
         wet_level = float(params.get("wet_level", 0.06))
         if wet_level <= 0.001:
             shutil.copy2(in_wav, out_wav)
-            return {**inputs, "vocal_wav": out_wav}
+            return {
+            **inputs,
+            "dry_vocal_wav": inputs.get("dry_vocal_wav") or in_wav,
+            "vocal_wav": out_wav,
+        }
 
         from pedalboard import Delay, HighpassFilter, LowpassFilter, Pedalboard
 
@@ -495,7 +530,11 @@ class StereoDelaySendNode(DspNodePlugin):
         sf.write(str(out_wav), mixed, sr, subtype="FLOAT")
         duck_str = f" | duck=-{duck_depth_db:.1f}dB" if duck_enabled else ""
         print(f"[*] [DSP: stereo_delay_send] delay={delay_ms:.0f}ms | fb={feedback:.2f} | wet={wet_level:.2f}{duck_str}")
-        return {**inputs, "vocal_wav": out_wav}
+        return {
+            **inputs,
+            "dry_vocal_wav": inputs.get("dry_vocal_wav") or in_wav,
+            "vocal_wav": out_wav,
+        }
 
 
 @DSP_NODES.register("dynamic_deesser")
