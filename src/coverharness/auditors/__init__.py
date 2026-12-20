@@ -1,4 +1,5 @@
 from .mix_auditor import MixReferenceAuditor
+from .pitch_auditor import PitchF0Auditor
 from .roughness_auditor import VocalRoughnessAuditor
 from .similarity_auditor import SpeakerSimilarityAuditor
 from .vocal_auditor import VocalArtifactAuditor
@@ -6,6 +7,7 @@ from .vocal_auditor import VocalArtifactAuditor
 __all__ = [
     "VocalArtifactAuditor",
     "VocalRoughnessAuditor",
+    "PitchF0Auditor",
     "SpeakerSimilarityAuditor",
     "MixReferenceAuditor",
 ]

@@ -33,6 +33,7 @@ class VocalArtifactAuditor(AuditorPlugin):
         cfg = params or {}
         max_harsh_delta = float(cfg.get("max_harsh_delta_db", 2.5))
         max_sil_rms_db = float(cfg.get("max_silence_rms_db", -46.0))
+        max_sib_delta = float(cfg.get("max_sibilance_delta_db", 3.5))
 
         conv_y, csr = sf.read(str(conv_path), dtype="float32")
         src_y, ssr = sf.read(str(src_path), dtype="float32")
@@ -91,6 +92,36 @@ class VocalArtifactAuditor(AuditorPlugin):
             src_dyn = conv_dyn = 0.0
             conv_active_rms_db = -90.0
 
+        # 4. 6-9kHz 齿音瞬态尖峰检测 (Sibilance Crest & Peak Hz)
+        def _sibilance_metrics(y_arr, rate):
+            from scipy.signal import butter, sosfilt
+
+            nyq = rate * 0.5
+            if nyq <= 9500.0 or len(y_arr) < 4096:
+                return -90.0, 7200.0
+            sos_sib = butter(2, [5800.0 / nyq, 9200.0 / nyq], btype="band", output="sos")
+            sos_body = butter(2, [350.0 / nyq, 2500.0 / nyq], btype="band", output="sos")
+            y_sib = sosfilt(sos_sib, y_arr).astype(np.float32)
+            y_body = sosfilt(sos_body, y_arr).astype(np.float32)
+            h_s = max(1, int(rate * 0.02))
+            nf_s = len(y_arr) // h_s
+            sib_rms = np.sqrt(np.mean(y_sib[: nf_s * h_s].reshape(nf_s, h_s) ** 2, axis=1) + 1e-12)
+            body_rms = np.sqrt(np.mean(y_body[: nf_s * h_s].reshape(nf_s, h_s) ** 2, axis=1) + 1e-12)
+            act_s = body_rms >= max(float(np.percentile(body_rms, 85)) * 0.15, 0.008)
+            if int(act_s.sum()) < 5:
+                return -90.0, 7200.0
+            crest_db = round(_db(float(np.percentile(sib_rms[act_s], 95))) - _db(float(np.median(body_rms[act_s]))), 2)
+            # 定位齿音突发帧的精确主峰频率
+            S_sib = np.abs(np.fft.rfft(y_sib[: min(len(y_sib), rate * 30)] * np.hanning(min(len(y_sib), rate * 30)))) ** 2
+            freqs_s = np.fft.rfftfreq(min(len(y_sib), rate * 30), d=1.0 / rate)
+            m_band = (freqs_s >= 5800.0) & (freqs_s <= 9200.0)
+            peak_hz = float(freqs_s[m_band][int(np.argmax(S_sib[m_band]))]) if np.any(m_band) else 7200.0
+            return crest_db, round(peak_hz, 1)
+
+        src_sib_crest, _ = _sibilance_metrics(src_m, csr)
+        conv_sib_crest, conv_sib_peak_hz = _sibilance_metrics(conv_m, csr)
+        sib_delta_db = round(conv_sib_crest - src_sib_crest, 2) if src_sib_crest > -80.0 else 0.0
+
         warnings: List[str] = []
         if harsh_delta > max_harsh_delta:
             warnings.append(
@@ -106,6 +137,11 @@ class VocalArtifactAuditor(AuditorPlugin):
                 f"原唱静音段残留杂音/拖音 RMS={sil_leak_rms_db:.1f} dBFS (阈值 <= {max_sil_rms_db:.1f} dBFS)，"
                 f"建议收紧 gate_close_threshold 或降低 rms_mix_rate"
             )
+        if sib_delta_db > max_sib_delta:
+            warnings.append(
+                f"干声 6-9kHz 齿音瞬态尖峰偏高 {sib_delta_db:+.2f} dB (主峰约 {conv_sib_peak_hz:.0f} Hz)，"
+                f"建议启用 dynamic_deesser (center_hz='auto', max_reduction_db=-4.0)"
+            )
 
         passed = len(warnings) == 0
         return {
@@ -114,6 +150,9 @@ class VocalArtifactAuditor(AuditorPlugin):
             "metrics": {
                 "harsh_2500_6500_delta_db": harsh_delta,
                 "warmth_150_350_delta_db": warmth_delta,
+                "sibilance_6k_9k_crest_db": conv_sib_crest,
+                "sibilance_6k_9k_delta_db": sib_delta_db,
+                "sibilance_peak_hz": conv_sib_peak_hz,
                 "silence_leak_rms_db": sil_leak_rms_db,
                 "silence_leak_peak_db": sil_leak_peak_db,
                 "source_dynamic_range_db": src_dyn,

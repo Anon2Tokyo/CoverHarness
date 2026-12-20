@@ -226,3 +226,73 @@ def test_p0_ms_sidechain_glue_and_profiler_metrics(tmp_path: Path):
         {"target_lufs": -14.0, "target_tp": -1.0, "glue_comp_enabled": True, "glue_ratio": 1.6, "export_flac": False},
     )
     assert Path(m_state["output_mp3"]).is_file() and Path(m_state["output_mp3"]).stat().st_size > 1000
+
+
+def test_p1_pitch_auditor_windowed_roughness_and_dynamic_deesser(tmp_path: Path):
+    sr = 44100
+    dur = 3.0
+    t = np.linspace(0.0, dur, int(sr * dur), endpoint=False, dtype=np.float32)
+
+    # 1. pitch_f0_auditor: 源信号 300Hz，目标 pitch=+2 半音 (~336.7Hz)，在 1.5s~2.2s 注入八度跳变 (+12 半音)
+    src = 0.25 * np.sin(2 * np.pi * 300.0 * t)
+    target_hz = 300.0 * (2.0 ** (2.0 / 12.0))
+    conv_ok = 0.25 * np.sin(2 * np.pi * target_hz * t)
+    conv_jump = conv_ok.copy()
+    j0, j1 = int(1.5 * sr), int(2.2 * sr)
+    conv_jump[j0:j1] = 0.25 * np.sin(2 * np.pi * (target_hz * 2.0) * t[j0:j1])
+
+    src_wav = tmp_path / "clean_vocals.wav"
+    ok_wav = tmp_path / "conv_ok.wav"
+    jump_wav = tmp_path / "conv_jump.wav"
+    sf.write(str(src_wav), src, sr, subtype="FLOAT")
+    sf.write(str(ok_wav), conv_ok, sr, subtype="FLOAT")
+    sf.write(str(jump_wav), conv_jump, sr, subtype="FLOAT")
+
+    ctx = JobContext(job_dir=tmp_path, ffmpeg_bin="ffmpeg", ffprobe_bin="ffprobe")
+    pitch_aud = AUDITORS.create("pitch_f0_auditor")
+    rep_ok = pitch_aud.audit(ctx, {"source_wav": src_wav, "converted_wav": ok_wav, "pitch": 2})
+    assert rep_ok["passed"] is True
+    assert rep_ok["metrics"]["pitch_rmse_cents"] < 15.0
+
+    rep_jump = pitch_aud.audit(ctx, {"source_wav": src_wav, "converted_wav": jump_wav, "pitch": 2})
+    assert rep_jump["passed"] is False
+    assert len(rep_jump["metrics"]["octave_jump_spans"]) >= 1
+    assert 1.3 <= rep_jump["metrics"]["octave_jump_spans"][0]["start_sec"] <= 1.7
+
+    # 2. 滑窗局部坏点定位 + 摇滚怒音角色护栏
+    rng = np.random.default_rng(42)
+    conv_bad = conv_ok.copy()
+    b0, b1 = int(1.0 * sr), int(1.8 * sr)
+    conv_bad[b0:b1] += 0.18 * rng.standard_normal(b1 - b0).astype(np.float32)
+    bad_wav = tmp_path / "conv_bad.wav"
+    sf.write(str(bad_wav), conv_bad, sr, subtype="FLOAT")
+
+    rough_aud = AUDITORS.create("vocal_roughness_auditor")
+    rep_bad = rough_aud.audit(ctx, {"source_wav": src_wav, "converted_wav": bad_wav})
+    assert len(rep_bad["metrics"]["bad_spans"]) >= 1
+    assert rep_bad["metrics"]["gritty_character_guard"] is False
+
+    rep_grit = rough_aud.audit(
+        ctx,
+        {"source_wav": src_wav, "converted_wav": ok_wav, "character_profile": {"acoustic_traits": "摇滚怒音 raspy"}},
+    )
+    assert rep_grit["metrics"]["gritty_character_guard"] is True
+
+    # 3. 6-9kHz 齿音检测 + dynamic_deesser 自适应衰减
+    sib_wave = (0.20 * np.sin(2 * np.pi * 600.0 * t) + 0.18 * np.sin(2 * np.pi * 7500.0 * t)).astype(np.float32)
+    sib_wav = tmp_path / "conv_sib.wav"
+    sf.write(str(sib_wav), np.stack([sib_wave, sib_wave], axis=1), sr, subtype="FLOAT")
+
+    art_before = AUDITORS.create("vocal_artifact_auditor").audit(ctx, {"source_wav": src_wav, "converted_wav": sib_wav})
+    assert art_before["metrics"]["sibilance_6k_9k_delta_db"] > 10.0
+    assert 7000.0 <= art_before["metrics"]["sibilance_peak_hz"] <= 8000.0
+
+    deess_state = DSP_NODES.create("dynamic_deesser").process(
+        ctx,
+        {"vocal_wav": sib_wav, "_step_idx": 1},
+        {"center_hz": "auto", "threshold_db": -26.0, "ratio": 4.0, "max_reduction_db": -5.0},
+    )
+    art_after = AUDITORS.create("vocal_artifact_auditor").audit(
+        ctx, {"source_wav": src_wav, "converted_wav": Path(deess_state["vocal_wav"])}
+    )
+    assert art_after["metrics"]["sibilance_6k_9k_crest_db"] < art_before["metrics"]["sibilance_6k_9k_crest_db"] - 2.0

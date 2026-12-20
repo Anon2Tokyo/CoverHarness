@@ -496,3 +496,84 @@ class StereoDelaySendNode(DspNodePlugin):
         duck_str = f" | duck=-{duck_depth_db:.1f}dB" if duck_enabled else ""
         print(f"[*] [DSP: stereo_delay_send] delay={delay_ms:.0f}ms | fb={feedback:.2f} | wet={wet_level:.2f}{duck_str}")
         return {**inputs, "vocal_wav": out_wav}
+
+
+@DSP_NODES.register("dynamic_deesser")
+class DynamicDeEsserNode(DspNodePlugin):
+    """自适应扫频动态去齿音节点（仅衰减 5.5-9.5kHz 齿音瞬态，强制封顶最大衰减量防止气声发闷）"""
+
+    description = "自适应扫频动态去齿音 (center_hz='auto' / threshold_db / max_reduction_db)"
+
+    def process(self, ctx: JobContext, inputs: Dict[str, Any], params: Dict[str, Any]) -> Dict[str, Any]:
+        import numpy as np
+        import soundfile as sf
+        from scipy.signal import butter, sosfiltfilt
+
+        in_wav = Path(inputs["vocal_wav"])
+        out_wav = ctx.job_dir / f"dsp_{inputs.get('_step_idx', 0):02d}_deesser.wav"
+
+        threshold_db = float(params.get("threshold_db", -22.0))
+        ratio = max(1.2, float(params.get("ratio", 3.0)))
+        max_red_db = -abs(float(params.get("max_reduction_db", -4.0)))
+        bw_hz = float(params.get("bandwidth_hz", 2600.0))
+        atk_ms = float(params.get("attack_ms", 3.0))
+        rel_ms = float(params.get("release_ms", 45.0))
+        center_cfg = params.get("center_hz", "auto")
+
+        audio, sr = sf.read(str(in_wav), dtype="float32")
+        if audio.ndim == 1:
+            audio = np.stack([audio, audio], axis=1)
+        nyq = sr * 0.5
+        if nyq <= 10000.0 or len(audio) < 1024:
+            shutil.copy2(in_wav, out_wav)
+            return {**inputs, "vocal_wav": out_wav}
+
+        mono = audio.mean(axis=1)
+        if isinstance(center_cfg, (int, float)):
+            center_hz = float(center_cfg)
+        else:
+            # 自动在 5800-9200Hz 扫描齿音能量主峰
+            n_fft = min(len(mono), sr * 20)
+            spec = np.abs(np.fft.rfft(mono[:n_fft] * np.hanning(n_fft))) ** 2
+            freqs = np.fft.rfftfreq(n_fft, d=1.0 / sr)
+            mask = (freqs >= 5800.0) & (freqs <= 9200.0)
+            center_hz = float(freqs[mask][int(np.argmax(spec[mask]))]) if np.any(mask) else 7200.0
+
+        lo_hz = max(4500.0, center_hz - bw_hz * 0.5)
+        hi_hz = min(nyq * 0.92, center_hz + bw_hz * 0.5)
+        sos = butter(2, [lo_hz / nyq, hi_hz / nyq], btype="band", output="sos")
+        sib_band = sosfiltfilt(sos, audio, axis=0).astype(np.float32)
+
+        # 快速包络追踪（5ms 步长）计算动态齿音衰减曲线
+        hop = max(1, int(round(sr * 0.005)))
+        sib_m = sib_band.mean(axis=1)
+        nf = max(1, len(sib_m) // hop)
+        rms = np.sqrt(np.mean(sib_m[: nf * hop].reshape(nf, hop) ** 2, axis=1) + 1e-12)
+        rms_db = 20.0 * np.log10(rms + 1e-9)
+
+        over_db = np.maximum(0.0, rms_db - threshold_db)
+        target_red = np.maximum(max_red_db, -over_db * (1.0 - 1.0 / ratio)).astype(np.float32)
+
+        a_c = float(np.exp(-5.0 / max(atk_ms, 0.5)))
+        r_c = float(np.exp(-5.0 / max(rel_ms, 5.0)))
+        smooth_red = np.zeros_like(target_red)
+        cur = 0.0
+        for i in range(nf):
+            x = float(target_red[i])
+            coef = a_c if x < cur else r_c
+            cur = coef * cur + (1.0 - coef) * x
+            smooth_red[i] = cur
+
+        t_f = (np.arange(nf, dtype=np.float32) + 0.5) * hop
+        red_s = np.interp(np.arange(len(audio), dtype=np.float32), t_f, smooth_red).astype(np.float32)
+        gain_s = (10.0 ** (red_s / 20.0)).astype(np.float32)
+
+        # 仅衰减齿音频带，非齿音频段（含基干与超高频空气感）保持完全无损
+        out = (audio - sib_band * (1.0 - gain_s[:, None])).astype(np.float32)
+        sf.write(str(out_wav), out, sr, subtype="FLOAT")
+        min_red = float(np.min(smooth_red)) if len(smooth_red) else 0.0
+        print(
+            f"[*] [DSP: dynamic_deesser] center={center_hz:.0f}Hz ({lo_hz:.0f}-{hi_hz:.0f}Hz) | "
+            f"th={threshold_db:.1f}dB | max_red={max_red_db:.1f}dB | applied_peak={min_red:.2f}dB"
+        )
+        return {**inputs, "vocal_wav": out_wav}

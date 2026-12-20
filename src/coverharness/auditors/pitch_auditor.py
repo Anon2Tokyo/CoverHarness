@@ -1,0 +1,160 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+coverharness/auditors/pitch_auditor.py - 转换后 F0 音准与八度跳变定位质检插件
+"""
+
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+from ..analyzers.acoustic_profiler import _to_mono
+from ..interfaces import AuditorPlugin, JobContext
+from ..registry import AUDITORS
+
+
+def _extract_clean_f0(y_22k, sr: int = 22050, fmin: float = 70.0, fmax: float = 1150.0):
+    """提取基频轨迹并对单帧八度毛刺做 3 帧中值平滑。"""
+    import librosa
+    import numpy as np
+    from scipy.ndimage import median_filter
+
+    f0 = librosa.yin(y_22k, fmin=fmin, fmax=fmax, sr=sr, frame_length=2048, hop_length=512)
+    rms = librosa.feature.rms(y=y_22k, frame_length=2048, hop_length=512)[0]
+    n = min(len(f0), len(rms))
+    f0 = f0[:n].astype(np.float32)
+    rms = rms[:n].astype(np.float32)
+    f0_smooth = median_filter(f0, size=3)
+    return f0_smooth, rms
+
+
+@AUDITORS.register("pitch_f0_auditor")
+class PitchF0Auditor(AuditorPlugin):
+    """对比转换干声与原唱（叠加目标 pitch）的 F0 轨迹，量化音分误差并定位跑调/八度跳变区间"""
+
+    description = "F0 音准质检：计算全曲音分 RMSE、跑调帧占比，并精确定位八度跳变/劈音时间段"
+
+    def audit(
+        self,
+        ctx: JobContext,
+        targets: Dict[str, Any],
+        params: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        import librosa
+        import numpy as np
+        import soundfile as sf
+
+        conv_path = Path(targets["converted_wav"])
+        src_path = Path(targets.get("source_wav", ctx.clean_vocals_wav))
+        cfg = params or {}
+        pitch_semi = int(targets.get("pitch", cfg.get("pitch", 0)))
+        off_pitch_cents = float(cfg.get("off_pitch_cents", 40.0))
+        max_off_pitch_pct = float(cfg.get("max_off_pitch_pct", 12.0))
+        max_rmse_cents = float(cfg.get("max_rmse_cents", 45.0))
+
+        conv_y, csr = sf.read(str(conv_path), dtype="float32")
+        src_y, ssr = sf.read(str(src_path), dtype="float32")
+        conv_m = librosa.resample(_to_mono(conv_y), orig_sr=csr, target_sr=22050) if csr != 22050 else _to_mono(conv_y)
+        src_m = librosa.resample(_to_mono(src_y), orig_sr=ssr, target_sr=22050) if ssr != 22050 else _to_mono(src_y)
+
+        n = min(len(conv_m), len(src_m))
+        conv_m, src_m = conv_m[:n], src_m[:n]
+        if n < 4096:
+            return {"passed": True, "warnings": [], "metrics": {"skipped": "音频过短无法评估 F0"}}
+
+        src_f0, src_rms = _extract_clean_f0(src_m, sr=22050)
+        conv_f0, conv_rms = _extract_clean_f0(conv_m, sr=22050)
+        nf = min(len(src_f0), len(conv_f0))
+        src_f0, src_rms = src_f0[:nf], src_rms[:nf]
+        conv_f0, conv_rms = conv_f0[:nf], conv_rms[:nf]
+
+        src_th = max(float(np.percentile(src_rms, 90)) * 0.16, 0.01)
+        conv_th = max(float(np.percentile(conv_rms, 90)) * 0.16, 0.01)
+        voiced = (
+            (src_rms >= src_th)
+            & (conv_rms >= conv_th)
+            & np.isfinite(src_f0)
+            & np.isfinite(conv_f0)
+            & (src_f0 >= 75.0)
+            & (src_f0 <= 1050.0)
+            & (conv_f0 >= 75.0)
+            & (conv_f0 <= 1120.0)
+        )
+
+        if int(voiced.sum()) < 10:
+            return {"passed": True, "warnings": [], "metrics": {"skipped": "有效有声帧不足"}}
+
+        expected_f0 = src_f0 * (2.0 ** (pitch_semi / 12.0))
+        cents_err = np.zeros(nf, dtype=np.float32)
+        cents_err[voiced] = 1200.0 * np.log2(np.maximum(conv_f0[voiced], 1e-3) / np.maximum(expected_f0[voiced], 1e-3))
+
+        v_err = cents_err[voiced]
+        abs_v_err = np.abs(v_err)
+        rmse_cents = round(float(np.sqrt(np.mean(v_err ** 2))), 2)
+        median_abs_cents = round(float(np.median(abs_v_err)), 2)
+        off_pitch_pct = round(float(np.mean(abs_v_err > off_pitch_cents) * 100.0), 2)
+
+        # 定位持续 >= 0.12s 的八度跳变 (>= 950 cents) 或严重跑调 (>= 150 cents) 区间
+        frame_sec = 512.0 / 22050.0
+        min_frames = max(3, int(round(0.12 / frame_sec)))
+        jump_mask = voiced & (np.abs(cents_err) >= 950.0)
+        severe_mask = voiced & (np.abs(cents_err) >= 150.0) & (~jump_mask)
+
+        def _collect_spans(mask, span_type: str) -> List[Dict[str, Any]]:
+            spans: List[Dict[str, Any]] = []
+            start = None
+            for i, flag in enumerate(mask):
+                if flag and start is None:
+                    start = i
+                elif not flag and start is not None:
+                    if i - start >= min_frames:
+                        spans.append(
+                            {
+                                "start_sec": round(start * frame_sec, 2),
+                                "end_sec": round(i * frame_sec, 2),
+                                "mean_cents_err": round(float(np.mean(cents_err[start:i])), 1),
+                                "type": span_type,
+                            }
+                        )
+                    start = None
+            if start is not None and (nf - start) >= min_frames:
+                spans.append(
+                    {
+                        "start_sec": round(start * frame_sec, 2),
+                        "end_sec": round(nf * frame_sec, 2),
+                        "mean_cents_err": round(float(np.mean(cents_err[start:nf])), 1),
+                        "type": span_type,
+                    }
+                )
+            return spans
+
+        octave_jump_spans = _collect_spans(jump_mask, "octave_jump")
+        severe_drift_spans = _collect_spans(severe_mask, "severe_pitch_drift")
+
+        warnings: List[str] = []
+        if octave_jump_spans:
+            warnings.append(
+                f"检测到 {len(octave_jump_spans)} 处疑似八度跳变/劈音区间（如 {octave_jump_spans[0]['start_sec']}s~"
+                f"{octave_jump_spans[0]['end_sec']}s），建议对局部段落调整 f0_method 或切换转换引擎"
+            )
+        if off_pitch_pct > max_off_pitch_pct:
+            warnings.append(
+                f"跑调帧占比 {off_pitch_pct:.1f}% 超过阈值 {max_off_pitch_pct:.1f}% (|误差| > {off_pitch_cents:.0f} cents)，"
+                f"建议检查移调 Key 是否超出角色舒适音域"
+            )
+        if rmse_cents > max_rmse_cents and not octave_jump_spans:
+            warnings.append(
+                f"全曲 F0 音分 RMSE={rmse_cents:.1f} cents 偏高 (阈值 <= {max_rmse_cents:.1f} cents)"
+            )
+
+        return {
+            "passed": len(warnings) == 0,
+            "warnings": warnings,
+            "metrics": {
+                "target_pitch_semitones": pitch_semi,
+                "pitch_rmse_cents": rmse_cents,
+                "median_abs_cents": median_abs_cents,
+                "off_pitch_frame_pct": off_pitch_pct,
+                "octave_jump_spans": octave_jump_spans,
+                "severe_drift_spans": severe_drift_spans,
+            },
+        }

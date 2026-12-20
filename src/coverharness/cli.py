@@ -142,6 +142,7 @@ def _run_vocal_audits(
     source_wav: Path,
     auditor_names: List[str],
     character_profile: Optional[Dict[str, Any]] = None,
+    pitch: int = 0,
 ) -> Dict[str, Any]:
     reports: Dict[str, Any] = {}
     all_passed = True
@@ -154,6 +155,7 @@ def _run_vocal_audits(
                 "converted_wav": converted_wav,
                 "source_wav": source_wav,
                 "character_profile": character_profile,
+                "pitch": pitch,
             },
         )
         reports[name] = rep
@@ -223,9 +225,16 @@ def cmd_convert(args: argparse.Namespace) -> None:
 
     auditor_names = recipe.get("audit", {}).get(
         "vocal_auditors",
-        ["vocal_artifact_auditor", "vocal_roughness_auditor", "speaker_similarity_auditor"],
+        ["vocal_artifact_auditor", "vocal_roughness_auditor", "pitch_f0_auditor", "speaker_similarity_auditor"],
     )
-    audit_summary = _run_vocal_audits(ctx, out_vocal, src_for_vc, auditor_names, character_profile=char_profile)
+    audit_summary = _run_vocal_audits(
+        ctx,
+        out_vocal,
+        src_for_vc,
+        auditor_names,
+        character_profile=char_profile,
+        pitch=int(conv_cfg.get("pitch", 0)),
+    )
     log_banner(f"Stage 2 干声质检结果: {'PASS ✓' if audit_summary['passed'] else 'WARNING !'}")
     print(json.dumps(audit_summary, ensure_ascii=False, indent=2))
 

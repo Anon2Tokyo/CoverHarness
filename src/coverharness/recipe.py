@@ -187,7 +187,7 @@ def build_recipe_template(character: str, engine: str = "rvc_v2") -> Dict[str, A
             },
         },
         "audit": {
-            "vocal_auditors": ["vocal_artifact_auditor"],
+            "vocal_auditors": ["vocal_artifact_auditor", "vocal_roughness_auditor", "pitch_f0_auditor"],
             "mix_auditors": ["mix_reference_auditor"],
         },
     }

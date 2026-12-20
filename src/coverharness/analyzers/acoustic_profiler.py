@@ -199,10 +199,15 @@ class AcousticProfilerAnalyzer(AnalyzerPlugin):
         voc_y, sr = sf.read(str(clean_path), dtype="float32")
         voc_m = _to_mono(voc_y)
 
-        # 1. 基频与角色黄金音域匹配
+        # 1. 基频与角色黄金音域匹配（对 YIN 单帧毛刺做 3 帧中值滤波）
+        from scipy.ndimage import median_filter
+
         voc_22k = librosa.resample(voc_m, orig_sr=sr, target_sr=22050) if sr != 22050 else voc_m
         rms_22k = librosa.feature.rms(y=voc_22k, frame_length=2048, hop_length=512)[0]
-        f0 = librosa.yin(voc_22k, fmin=70.0, fmax=1100.0, sr=22050, frame_length=2048, hop_length=512)
+        f0 = median_filter(
+            librosa.yin(voc_22k, fmin=70.0, fmax=1100.0, sr=22050, frame_length=2048, hop_length=512),
+            size=3,
+        )
         n = min(len(rms_22k), len(f0))
         rms_22k, f0 = rms_22k[:n], f0[:n]
         rms_th = max(float(np.percentile(rms_22k, 90)) * 0.12, 0.008)
