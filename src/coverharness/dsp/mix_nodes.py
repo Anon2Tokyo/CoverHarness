@@ -641,11 +641,79 @@ class SectionViMatcherNode(DspNodePlugin):
         return out_state
 
 
-@DSP_NODES.register("spectral_pocket_mix")
-class SpectralPocketMixNode(DspNodePlugin):
-    """16 频带 Bark/ERB 动态 EQ 挖槽混音（Trackspacer 逻辑：仅对伴奏 Mid 声道冲突频带做 <= 2.5dB 柔和让位）"""
+def _hz_to_erb(f_hz):
+    import numpy as np
 
-    description = "16 频带 M/S 动态 EQ 挖槽混音 (Trackspacer 逻辑，严格保留伴奏 Side 宽度与音色厚度)"
+    return 21.4 * np.log10(0.00437 * np.maximum(f_hz, 0.0) + 1.0)
+
+
+def _erb_to_hz(erb):
+    import numpy as np
+
+    return (np.power(10.0, erb / 21.4) - 1.0) / 0.00437
+
+
+def _compute_erb_duck_mask(
+    S_voc,
+    Z_carrier,
+    freqs,
+    sr: int,
+    hop: int,
+    lo_hz: float,
+    hi_hz: float,
+    num_bands: int,
+    max_duck_db: float,
+    attack_sec: float = 0.012,
+    release_sec: float = 0.120,
+):
+    """按 Glasberg-Moore ERB 心理声学临界频带计算单通道（Mid 或 Side）零相位动态频谱避让增益矩阵。"""
+    import numpy as np
+    from scipy.ndimage import gaussian_filter1d
+
+    gain_mat = np.ones_like(S_voc, dtype=np.float32)
+    if max_duck_db <= 1e-3 or hi_hz <= lo_hz + 50.0:
+        return gain_mat
+
+    hi_eff = min(hi_hz, sr * 0.46)
+    erb_edges = np.linspace(float(_hz_to_erb(lo_hz)), float(_hz_to_erb(hi_eff)), max(4, int(num_bands)) + 1)
+    edges = _erb_to_hz(erb_edges)
+    nf = S_voc.shape[1]
+    a_c = float(np.exp(-(hop / float(sr)) / max(attack_sec, 0.002)))
+    r_c = float(np.exp(-(hop / float(sr)) / max(release_sec, 0.015)))
+
+    for b in range(len(edges) - 1):
+        bm = (freqs >= edges[b]) & (freqs < edges[b + 1])
+        if not np.any(bm):
+            continue
+        v_e = np.sqrt(np.mean(S_voc[bm] ** 2, axis=0) + 1e-12)
+        c_e = np.sqrt(np.mean(np.abs(Z_carrier[bm]) ** 2, axis=0) + 1e-12)
+        v_th = max(float(np.percentile(v_e, 85)) * 0.15, 1e-4)
+        c_th = max(float(np.percentile(c_e, 85)) * 0.10, 1e-4)
+        # 仅当人声与伴奏载体在该 ERB 临界频带同时活跃竞争时触发温和让位
+        v_act = np.clip((v_e - v_th) / (v_th * 3.0 + 1e-6), 0.0, 1.0)
+        c_comp = np.clip(c_e / (v_e * 0.5 + c_th + 1e-6), 0.0, 1.0)
+        conflict = v_act * c_comp
+        env = np.zeros(nf, dtype=np.float32)
+        cur = 0.0
+        for t_i in range(nf):
+            x = float(conflict[t_i])
+            c = a_c if x > cur else r_c
+            cur = c * cur + (1.0 - c) * x
+            env[t_i] = cur
+        band_gain = (10.0 ** (-max_duck_db * env / 20.0)).astype(np.float32)
+        gain_mat[bm, :] = band_gain[None, :]
+
+    # 频域轻平滑消除相邻 ERB 频带硬边界振铃
+    gain_mat = gaussian_filter1d(gain_mat, sigma=1.4, axis=0).astype(np.float32)
+    return gain_mat
+
+
+@DSP_NODES.register("spectral_pocket_mix")
+@DSP_NODES.register("spectral_unmask_mix")
+class SpectralPocketMixNode(DspNodePlugin):
+    """ERB 28 频带 M/S 双通道频谱解掩蔽混音（Trackspacer 原理：Mid 全带深让位 + Side 高频吉他/镲片碰撞区轻让位）"""
+
+    description = "ERB 28 频带 M/S 频谱解掩蔽混音 (Mid 280-7500Hz 深让位 + Side 1800-7500Hz 吉他/镲片碰撞区轻让位)"
 
     def process(self, ctx: JobContext, inputs: Dict[str, Any], params: Dict[str, Any]) -> Dict[str, Any]:
         import librosa
@@ -660,9 +728,15 @@ class SpectralPocketMixNode(DspNodePlugin):
         v_gain = 10.0 ** (float(params.get("vocal_gain_db", 0.5)) / 20.0)
         i_gain = 10.0 ** (float(params.get("inst_gain_db", -0.5)) / 20.0)
         h_gain = 10.0 ** (float(params.get("harmony_gain_db", -8.0)) / 20.0)
-        max_duck_db = max(0.0, min(abs(float(params.get("max_duck_db", 2.5))), 4.0))
-        lo_hz = float(params.get("lo_hz", 300.0))
-        hi_hz = float(params.get("hi_hz", 5500.0))
+        max_duck_db = max(0.0, min(abs(float(params.get("max_duck_db", 2.8))), 4.5))
+        lo_hz = float(params.get("lo_hz", 280.0))
+        hi_hz = float(params.get("hi_hz", 7500.0))
+        num_bands = max(8, min(48, int(params.get("num_bands", 28))))
+        side_duck_db = max(0.0, min(abs(float(params.get("side_duck_db", 1.5))), 3.0))
+        side_lo_hz = float(params.get("side_lo_hz", 1800.0))
+        side_hi_hz = float(params.get("side_hi_hz", 7500.0))
+        attack_sec = max(0.002, float(params.get("spectral_attack_ms", 12.0)) / 1000.0)
+        release_sec = max(0.015, float(params.get("spectral_release_ms", 120.0)) / 1000.0)
 
         vy, sr = sf.read(str(vocal_wav), dtype="float32")
         iy, isr = sf.read(str(inst_wav), dtype="float32")
@@ -685,7 +759,7 @@ class SpectralPocketMixNode(DspNodePlugin):
         vy = vy * v_gain
         iy = iy * i_gain
 
-        # M/S 分离伴奏，仅对 Mid 声道执行 16 频带动态挖槽，Side 声道保持完全无损
+        # M/S 分离伴奏：Mid 全碰撞带深避让 + Side 仅 1.8k-7.5kHz 吉他/镲片碰撞区轻避让（低频立体声铺底 100% 零损伤）
         inst_mid = 0.5 * (iy[:, 0] + iy[:, 1])
         inst_side = 0.5 * (iy[:, 0] - iy[:, 1])
         voc_mono = 0.5 * (vy[:, 0] + vy[:, 1])
@@ -696,41 +770,42 @@ class SpectralPocketMixNode(DspNodePlugin):
         Z_mid = librosa.stft(inst_mid, n_fft=n_fft, hop_length=hop)
         freqs = librosa.fft_frequencies(sr=sr, n_fft=n_fft)
 
-        # 构建 16 个对数/Bark 近似临界频带 (300Hz - 5500Hz)
-        edges = np.geomspace(lo_hz, min(hi_hz, sr * 0.45), 17)
-        gain_mat = np.ones_like(S_voc, dtype=np.float32)
-        nf = S_voc.shape[1]
-        a_c = float(np.exp(-(hop / sr) / 0.015))
-        r_c = float(np.exp(-(hop / sr) / 0.120))
+        mid_gain = _compute_erb_duck_mask(
+            S_voc,
+            Z_mid,
+            freqs,
+            sr=sr,
+            hop=hop,
+            lo_hz=lo_hz,
+            hi_hz=hi_hz,
+            num_bands=num_bands,
+            max_duck_db=max_duck_db,
+            attack_sec=attack_sec,
+            release_sec=release_sec,
+        )
+        mid_carved = librosa.istft(Z_mid * mid_gain, hop_length=hop, length=n).astype(np.float32)
 
-        for b in range(16):
-            bm = (freqs >= edges[b]) & (freqs < edges[b + 1])
-            if not np.any(bm):
-                continue
-            v_e = np.sqrt(np.mean(S_voc[bm] ** 2, axis=0) + 1e-12)
-            m_e = np.sqrt(np.mean(np.abs(Z_mid[bm]) ** 2, axis=0) + 1e-12)
-            v_th = max(float(np.percentile(v_e, 85)) * 0.15, 1e-4)
-            m_th = max(float(np.percentile(m_e, 85)) * 0.10, 1e-4)
-            # 仅当人声与伴奏 Mid 在该频带同时活跃时计算温和让位比例（伴奏越强且人声越活跃，让位越充分）
-            v_act = np.clip((v_e - v_th) / (v_th * 3.0 + 1e-6), 0.0, 1.0)
-            m_comp = np.clip(m_e / (v_e * 0.5 + m_th + 1e-6), 0.0, 1.0)
-            conflict = v_act * m_comp
-            env = np.zeros(nf, dtype=np.float32)
-            cur = 0.0
-            for t_i in range(nf):
-                x = float(conflict[t_i])
-                c = a_c if x > cur else r_c
-                cur = c * cur + (1.0 - c) * x
-                env[t_i] = cur
-            band_gain = (10.0 ** (-max_duck_db * env / 20.0)).astype(np.float32)
-            gain_mat[bm, :] = band_gain[None, :]
+        if side_duck_db > 1e-3:
+            Z_side = librosa.stft(inst_side, n_fft=n_fft, hop_length=hop)
+            side_bands = max(8, num_bands // 2)
+            side_gain = _compute_erb_duck_mask(
+                S_voc,
+                Z_side,
+                freqs,
+                sr=sr,
+                hop=hop,
+                lo_hz=side_lo_hz,
+                hi_hz=side_hi_hz,
+                num_bands=side_bands,
+                max_duck_db=side_duck_db,
+                attack_sec=attack_sec,
+                release_sec=release_sec,
+            )
+            side_carved = librosa.istft(Z_side * side_gain, hop_length=hop, length=n).astype(np.float32)
+        else:
+            side_carved = inst_side
 
-        # 沿频率轴做温和的高斯平滑，消除相邻 Bark 频带间的硬边界阶跃与 STFT 振铃
-        from scipy.ndimage import gaussian_filter1d
-
-        gain_mat = gaussian_filter1d(gain_mat, sigma=1.5, axis=0).astype(np.float32)
-        mid_carved = librosa.istft(Z_mid * gain_mat, hop_length=hop, length=n).astype(np.float32)
-        inst_out = np.stack([mid_carved + inst_side, mid_carved - inst_side], axis=1)
+        inst_out = np.stack([mid_carved + side_carved, mid_carved - side_carved], axis=1)
         carved_inst_wav = ctx.job_dir / "mix_carved_inst.wav"
         sf.write(str(carved_inst_wav), inst_out.astype(np.float32), sr, subtype="FLOAT")
         mixed = vy + inst_out
@@ -770,7 +845,8 @@ class SpectralPocketMixNode(DspNodePlugin):
 
         sf.write(str(raw_mix_wav), mixed.astype(np.float32), sr, subtype="FLOAT")
         print(
-            f"[*] [DSP: spectral_pocket_mix] 16-band M/S pocket ({lo_hz:.0f}-{hi_hz:.0f}Hz) | "
-            f"max_duck=-{max_duck_db:.1f}dB"
+            f"[*] [DSP: spectral_pocket_mix] {num_bands}-band ERB M/S unmask "
+            f"(Mid {lo_hz:.0f}-{hi_hz:.0f}Hz max=-{max_duck_db:.1f}dB | "
+            f"Side {side_lo_hz:.0f}-{side_hi_hz:.0f}Hz max=-{side_duck_db:.1f}dB)"
         )
         return {**inputs, "pre_master_wav": raw_mix_wav, "carved_inst_wav": carved_inst_wav}

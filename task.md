@@ -324,13 +324,13 @@
 
 ## M15：ERB 多频段 M/S 频谱解掩蔽混音（`spectral_unmask_mix`）+ 审计打磨 + 文档同步
 
-- [ ] **M15.1 新增 `spectral_unmask_mix`（Trackspacer 原理的 ERB 28 带 M/S 频谱侧链避让）**
+- [x] **M15.1 新增 `spectral_unmask_mix`（Trackspacer 原理的 ERB 28 带 M/S 频谱侧链避让）**
   - 文件：`src/coverharness/dsp/mix_nodes.py`、`src/coverharness/dsp/__init__.py`、`src/coverharness/recipe.py`
   - 改动：在 44.1kHz 零相位 WOLA STFT 中将伴奏拆分为 Mid / Side 通道，使用 ERB 心理声学三角滤波器组追踪人声实时频谱包络，对 **Mid 通道（280–7500Hz 深让位）** 与 **Side 通道（1800–7500Hz 失真吉他/镲片碰撞区轻让位）** 施加平滑时间包络动态避让，保留原相位与低频厚度/立体声宽度，彻底终结高潮高频打架。
-- [ ] **M15.2 引擎感知审计小修与 `SKILL.md` 同步**
+- [x] **M15.2 引擎感知审计小修与 `SKILL.md` 同步**
   - 文件：`src/coverharness/auditors/pitch_auditor.py`、`skills/coverharness/SKILL.md`
   - 改动：完善 `pitch_f0_auditor` 的 `seed_vc` 引擎感知建议；在 `SKILL.md` 写入 V4.0 全套科学桥接、共振抑制、清音清晰度、相对去齿音与 ERB 频谱解掩蔽 SOP。
-- [ ] **M15.3 验收与单测**
+- [x] **M15.3 验收与单测**
   - 新增 M15 纯 CPU 单元测试：验证人声 3kHz 发声时精准压低伴奏 3kHz 同时 150Hz 低频零损伤，Side 通道低频 0 损伤且高频碰撞区正确让位；跑通全量单元测试。
 
 ---

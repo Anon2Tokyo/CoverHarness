@@ -1,11 +1,11 @@
 ---
 name: coverharness
-description: Orchestrate the pluggable CoverHarness V3.2 AI voice cover pipeline (`coverharness` CLI) with panoptic acoustic-musicological profiling, F0×H1-H2 phrase ref routing, anti-Goodhart guardrails, declarative recipes, drum-preserving transposition, objective quality gates, and zero-cost blind Subagent audio critique (single-track & randomized A/B PK).
+description: Orchestrate the pluggable CoverHarness V4.0 AI voice cover pipeline (`coverharness` CLI) with panoptic acoustic-musicological profiling, F0×H1-H2 phrase ref routing, Seed-VC scientific bridge (Anchored Style SLERP & voiced-island physiological F0 filter), Soothe2-style resonance taming, unvoiced consonant clarity, level-independent de-essing, ERB 28-band M/S spectral unmasking, objective quality gates, and zero-cost blind Subagent audio critique.
 ---
 
 # coverharness
 
-Act as the studio producer and parameter orchestrator for **CoverHarness V3.2** (`coverharness` CLI). Never rely on blind defaults or proxy metrics alone: always inspect `song_profile.json` and `models/<character>/metadata.json` first, author a restrained song-adapted `recipe.json`, pass objective vocal/mix gates, and complete a **strictly blind zero-context Subagent listening audit** (`coverharness blind-pack` + `blind-audio-critic`) before final delivery.
+Act as the studio producer and parameter orchestrator for **CoverHarness V4.0** (`coverharness` CLI). Never rely on blind defaults or proxy metrics alone: always inspect `song_profile.json` and `models/<character>/metadata.json` first, author a restrained song-adapted `recipe.json`, pass objective vocal/mix gates, and complete a **strictly blind zero-context Subagent listening audit** (`coverharness blind-pack` + `blind-audio-critic`) before final delivery.
 
 ## Step-by-Step Orchestration Protocol
 
@@ -42,7 +42,10 @@ Act as the studio producer and parameter orchestrator for **CoverHarness V3.2** 
 - **Engine Selection, Dual-Axis Auto Ref Routing & Surgical `span_overrides` (`convert`)** *(see `references/applio-rvc-params.md` and `references/seed-vc-params.md`)*:
   - Keep `pre_gate_enabled: false` (default). Never post-pitch-shift RVC output vocals.
   - `rvc_v2` supports `f0_method` (`rmvpe`/`crepe`/`swiftf0`/`fcpe`), `formant_shifting`, `hop_length`, and `split_audio`.
-  - `seed_vc` enforces 44.1 kHz SVC (`f0_condition=True`, `auto_f0_adjust=False`); when the character has multi-ref acoustic profiling (`soft / mid / belt / high`), set `"auto_ref_routing": true` (and optional `ref_overrides` per ref key) so phrases automatically match on both `projected F0` and glottal closure `H1-H2` (with automatic sparse-section damping against jarring piano-verse jumps).
+  - `seed_vc` enforces 44.1 kHz SVC (`f0_condition=True`, `auto_f0_adjust=False`) via the self-hosted scientific bridge (`use_scientific_bridge: true`):
+    - **Anchored Style SLERP (`style_blend_alpha: 0.40–0.55`)**: decouples global speaker timbre (`style2`, blended toward the spherical centroid of all clean character refs) from per-bucket `mel2/prompt_condition` vocal effort — preserving full soft-to-belt dynamic contrast while eliminating "persona switching" timbre jumps across phrases.
+    - **Voiced-Island Physiological F0 Filter (`f0_smooth_cutoff_hz: 10.0`, `f0_glitch_semitones: 1.5`)**: strips >11 Hz RMVPE micro-jitter and isolated subharmonic spikes strictly inside continuous voiced islands while keeping 4.5–7.5 Hz human vibrato >95% intact (zero unvoiced smearing). Use `overlap_frame_len: 32` and `crossfade_sec: 0.14` for seamless long-note continuity.
+    - When the character has multi-ref acoustic profiling (`soft / mid / belt / high`), set `"auto_ref_routing": true` (and optional `ref_overrides` per ref key) so phrases automatically match on both `projected F0` and glottal closure `H1-H2` (with automatic sparse-section damping against jarring piano-verse jumps).
     - **Anti-Goodhart `cfg_rate` & `rms_mix_rate` Redlines**: Keep sustained/high-note `cfg_rate` restrained at **`0.62–0.68`** (never push `>= 0.75` on sustained high ballads — it inflates CAM++ while causing thin, metallic/plastic artifacts!). Keep `rms_mix_rate` moderate (`0.18–0.32`) unless separation is ultra-clean and breath tails remain quiet.
   - **Harmony Conversion Safety**: only set `convert.convert_harmony: true` when `harmony_profile.convert_harmony_safe: true` (monophonic clean backing). When `convert_harmony_safe: false` (polyphonic chords/choir), keep `convert_harmony: false` and use shifted original harmony widened to the sides.
   - **`convert.span_overrides`**: When `pitch_f0_auditor` or `vocal_roughness_auditor` reports localized bad spans (`[start_sec, end_sec]`), patch ONLY those exact spans (`[{"start_sec": 42.5, "end_sec": 45.2, "engine": "seed_vc", "params": {...}, "crossfade_ms": 100}]`) instead of altering the entire verse/chorus.
@@ -51,7 +54,9 @@ Act as the studio producer and parameter orchestrator for **CoverHarness V3.2** 
   - **`breath_controller`** *(optional, before compression)*: when `sibilance_breath_profile.breath_to_vocal_db > -22 dB`, softly attenuate unvoiced breaths by `-12` to `-18 dB` (preserving natural human breathing instead of hard-gating), or re-blend `aspiration.wav` via `aspiration_reblend_db`.
   - **`vocal_rider`**: disable when `structure.inst_dynamic_contrast_db >= 10 dB`.
   - **`tube_warmth`**: 2×/4× oversampled (`oversample: 2`, default) even-order harmonic warmth (`drive: 1.5-1.7`, `bias: 0.06-0.08`, `mix: 0.15-0.22`, `lp_hz: 7500-8000` on dense sections).
-  - **`dynamic_deesser`**: set `center_hz: "auto"` (or pin from `sibilance_breath_profile.sibilance_peak_hz`), `max_reduction_db: -4.0`, and set `vocal_eq_dynamics.deesser_intensity: 0.0`.
+  - **`unvoiced_consonant_clarity`** *(optional, place BEFORE `dynamic_deesser`)*: restores 3.2–8.8 kHz articulation strictly inside non-periodic unvoiced consonant transients (zero voiced/vowel leakage) when fast high-pitch lyrics sound blurred (`max_boost_db: 3.0–3.5`, `reinject_mix: 0.14–0.18`).
+  - **`dynamic_resonance_tamer`** *(Soothe2 / DyERS style, recommended enabled)*: zero-phase WOLA STFT time-smoothed peak detector taming narrowband coherent harshness spikes in `2.0–6.2 kHz` (`threshold_db: 4.5`, `depth: 0.50–0.60`, `max_reduction_db: -3.5`) without dulling airy sheen or rock grit.
+  - **`dynamic_deesser`**: use `threshold_mode: "hybrid"` (level-independent sibilance-to-broadband ratio `relative_threshold_db: -11.5` + `noise_floor_db: -52.0`) so quiet breathy outro sibilants are tamed just as reliably as loud chorus belting; set `center_hz: "auto"` and `vocal_eq_dynamics.deesser_intensity: 0.0`.
   - **`vocal_eq_dynamics` (N-Band Parametric EQ + Controllable Serial Comp)**:
     - Use `mud_hz/mud_db` (`350–500 Hz`, `-1.5 to -3.0 dB` if `mud_350_600` is in `masking_profile.hotspot_bands`), `nasal_hz/nasal_db` (`900–1300 Hz`, `-1.0 to -2.0 dB` if nasal), `warm_db`, `presence_db`, `air_db`, arbitrary `extra_bands`, explicit `comp1_attack_ms/release_ms`, `comp2_attack_ms/release_ms`, and `output_gain_db`.
   - **`parallel_vocal_crush`** *(optional, default `enabled: false`)*: zero-phase **`180–1600 Hz` chest-only** 1176-style parallel compression + mild oversampled warmth (`drive: 1.25`, `mix: 0.12`). **NEVER raise `lp_hz` above `1800 Hz` or stack high `drive` with `tube_warmth` and positive `presence_db` on AI vocals** — `2k–4.5kHz` is the AI vocoder metallic glare zone! Leave disabled on airy/delicate acoustic or traditional-instrument ballads.
@@ -61,7 +66,7 @@ Act as the studio producer and parameter orchestrator for **CoverHarness V3.2** 
 - **Harmony, Drum-Preserving Transposition, Mix Bus & Mastering**:
   - **`mix.harmony`**: explicitly control `source` (`"converted"` / `"original"` / `"none"` / `"auto"`), `gain_db`, `hp_hz` (`150–180`), `lp_hz` (`9000–11000`), `mid_scale` (`0.75–0.85`), `side_scale` (`1.20–1.35`), and `pitch_shift_with_inst: true`.
   - **Drum-Preserving Key Shift**: when `convert.inst_pitch != 0`, set `mix.balance.preserve_drums: true` (separates & caches drums so only harmonic instruments transpose, keeping drum punch intact; optional `inst_pitch_backend: "signalsmith"`).
-  - **Mix Bus**: prefer `sidechain_mode: "multiband_ms"` with `max_duck_db` guided by `masking_profile.recommended_max_duck_db`; enable `vi_match_enabled: true` on wide-dynamic songs (using `vi_brightness_offset_db` from `character_vs_song_delta`).
+  - **Mix Bus**: prefer `sidechain_mode: "multiband_ms"` (28-band ERB M/S spectral unmasking: Mid `280–7500 Hz` guided by `max_duck_db` + Side `1800–7500 Hz` light guitar/cymbal unmasking via `side_duck_db: 1.2–1.6`, zero low-end stereo loss); enable `vi_match_enabled: true` on wide-dynamic songs (using `vi_brightness_offset_db` from `character_vs_song_delta`).
   - **Master**: `mode: "linear_true_peak"`, `glue_comp_enabled: true`, `target_lufs: -14.0`, `target_tp: -1.0`.
 
 ### 3. Stage 2–4: Convert, Mix & `MixCritic` Self-Healing Loop

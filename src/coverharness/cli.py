@@ -629,8 +629,8 @@ def cmd_mix(args: argparse.Namespace) -> None:
             vi_params,
         )
 
-    # 3. 混音节点（支持 multiband_ms 16 频带动态挖槽 或 sidechain_mix 三频 M/S 侧链）
-    if str(balance_cfg.get("sidechain_mode", "")).lower() == "multiband_ms":
+    # 3. 混音节点（支持 multiband_ms / erb_ms / spectral_unmask 28 带 ERB M/S 频谱解掩蔽 或 sidechain_mix 三频侧链）
+    if str(balance_cfg.get("sidechain_mode", "")).lower() in ("multiband_ms", "erb_ms", "spectral_unmask"):
         state = DSP_NODES.create("spectral_pocket_mix").process(ctx, state, balance_cfg)
     else:
         state = DSP_NODES.create("sidechain_mix").process(ctx, state, balance_cfg)

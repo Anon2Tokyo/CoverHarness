@@ -200,11 +200,15 @@ class PitchF0Auditor(AuditorPlugin):
             )
             repair_hints.append(
                 {
-                    "param_path": "convert.params.f0_method",
+                    "param_path": "convert.params.f0_smooth_cutoff_hz" if is_seedvc else "convert.params.f0_method",
                     "action": "set",
-                    "suggested_delta": "rmvpe",
-                    "bounds": ["rmvpe", "crepe", "swiftf0"],
-                    "reason": f"全曲 F0 RMSE={rmse_cents:.1f} cents 偏高，建议核对音高提取后端",
+                    "suggested_delta": 10.0 if is_seedvc else "rmvpe",
+                    "bounds": [8.0, 12.0] if is_seedvc else ["rmvpe", "crepe", "swiftf0"],
+                    "reason": (
+                        f"全曲 F0 RMSE={rmse_cents:.1f} cents 偏高，建议确认开启科学桥接生理 F0 滤波 (f0_smooth_cutoff_hz=10.0) 与合理 diffusion_steps"
+                        if is_seedvc
+                        else f"全曲 F0 RMSE={rmse_cents:.1f} cents 偏高，建议核对音高提取后端"
+                    ),
                     "spans": [],
                 }
             )

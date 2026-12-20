@@ -142,7 +142,7 @@ def build_recipe_template(character: str, engine: str = "rvc_v2") -> Dict[str, A
         }
 
     return {
-        "schema_version": "2.2",
+        "schema_version": "4.0",
         "character": character,
         "song_title": "",
         "rationale": "由 AI Agent 根据 song_profile.json 与角色声学档案定制",
@@ -323,7 +323,13 @@ def build_recipe_template(character: str, engine: str = "rvc_v2") -> Dict[str, A
                 "inst_pitch_backend": "pedalboard",
                 "sidechain_enabled": True,
                 "sidechain_mode": "multiband_ms",
-                "max_duck_db": 2.5,
+                "num_bands": 28,
+                "lo_hz": 280.0,
+                "hi_hz": 7500.0,
+                "max_duck_db": 2.6,
+                "side_duck_db": 1.4,
+                "side_lo_hz": 1800.0,
+                "side_hi_hz": 7500.0,
                 "sidechain_threshold": 0.04,
                 "sidechain_ratio": 1.8,
                 "sidechain_attack_ms": 18.0,

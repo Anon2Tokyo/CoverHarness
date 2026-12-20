@@ -1815,6 +1815,78 @@ def test_m14_vocal_precision_dsp_nodes(tmp_path: Path):
     assert vw_diff < 1e-4, f"浊音元音段绝不允许被修改: max_diff={vw_diff:.6f}"
 
 
+def test_m15_erb_ms_spectral_unmask_and_pitch_auditor_hint(tmp_path: Path):
+    sr = 44100
+    dur = 1.5
+    n = int(sr * dur)
+    t = np.linspace(0.0, dur, n, endpoint=False, dtype=np.float32)
+    ctx = JobContext(job_dir=tmp_path, ffmpeg_bin="ffmpeg", ffprobe_bin="ffprobe")
+
+    # 构造人声在 3200Hz 强唱；伴奏含 Mid(150Hz 底鼓 + 3200Hz 碰撞) + Side(400Hz 宽铺底 + 3200Hz 失真吉他/镲片碰撞)
+    voc = (0.28 * np.sin(2.0 * np.pi * 3200.0 * t)).astype(np.float32)
+    inst_mid = (0.25 * np.sin(2.0 * np.pi * 150.0 * t) + 0.25 * np.sin(2.0 * np.pi * 3200.0 * t)).astype(np.float32)
+    inst_side = (0.22 * np.sin(2.0 * np.pi * 400.0 * t) + 0.22 * np.sin(2.0 * np.pi * 3200.0 * t)).astype(np.float32)
+    inst_st = np.stack([inst_mid + inst_side, inst_mid - inst_side], axis=1).astype(np.float32)
+    voc_st = np.stack([voc, voc], axis=1).astype(np.float32)
+
+    vw = tmp_path / "m15_voc.wav"
+    iw = tmp_path / "m15_inst.wav"
+    sf.write(str(vw), voc_st, sr, subtype="FLOAT")
+    sf.write(str(iw), inst_st, sr, subtype="FLOAT")
+
+    res = DSP_NODES.create("spectral_unmask_mix").process(
+        ctx,
+        {"vocal_wav": vw, "inst_wav": iw},
+        {
+            "vocal_gain_db": 0.0,
+            "inst_gain_db": 0.0,
+            "num_bands": 28,
+            "lo_hz": 280.0,
+            "hi_hz": 7500.0,
+            "max_duck_db": 3.5,
+            "side_duck_db": 2.2,
+            "side_lo_hz": 1800.0,
+            "side_hi_hz": 7500.0,
+        },
+    )
+    carved, _ = sf.read(str(res["carved_inst_wav"]), dtype="float32")
+    c_mid = 0.5 * (carved[:, 0] + carved[:, 1])
+    c_side = 0.5 * (carved[:, 0] - carved[:, 1])
+
+    def _band_db(sig_a, sig_b, f0, f1):
+        win = np.hanning(len(sig_a))
+        Sa = np.abs(np.fft.rfft(sig_a * win)) ** 2
+        Sb = np.abs(np.fft.rfft(sig_b * win)) ** 2
+        frq = np.fft.rfftfreq(len(sig_a), d=1.0 / sr)
+        m = (frq >= f0) & (frq <= f1)
+        return float(10.0 * np.log10((np.sum(Sb[m]) + 1e-12) / (np.sum(Sa[m]) + 1e-12)))
+
+    mid_150_delta = _band_db(inst_mid, c_mid, 130.0, 170.0)
+    mid_3200_delta = _band_db(inst_mid, c_mid, 3100.0, 3300.0)
+    side_400_delta = _band_db(inst_side, c_side, 370.0, 430.0)
+    side_3200_delta = _band_db(inst_side, c_side, 3100.0, 3300.0)
+
+    assert abs(mid_150_delta) < 0.25, f"Mid 150Hz 低频不应受损: {mid_150_delta:.2f}dB"
+    assert mid_3200_delta <= -1.5, f"Mid 3200Hz 碰撞带避让不足: {mid_3200_delta:.2f}dB"
+    assert abs(side_400_delta) < 0.25, f"Side 400Hz 低中频宽声场不应受损: {side_400_delta:.2f}dB"
+    assert side_3200_delta <= -0.9, f"Side 3200Hz 吉他/镲片碰撞带避让不足: {side_3200_delta:.2f}dB"
+
+    # 验证 pitch_f0_auditor 在 seed_vc 模式下 RMSE 偏高时不再误报 RVC f0_method
+    src_p = tmp_path / "p_src.wav"
+    conv_p = tmp_path / "p_conv.wav"
+    # 故意偏移 +60 cents (约 1.0353 倍频，不触发八度跳变但触发 RMSE > 45c)
+    sf.write(str(src_p), (0.25 * np.sin(2.0 * np.pi * 300.0 * t)).astype(np.float32), sr, subtype="FLOAT")
+    sf.write(str(conv_p), (0.25 * np.sin(2.0 * np.pi * (300.0 * (2.0 ** (0.60 / 12.0))) * t)).astype(np.float32), sr, subtype="FLOAT")
+    prep = AUDITORS.create("pitch_f0_auditor").audit(
+        ctx,
+        {"source_wav": src_p, "converted_wav": conv_p, "pitch": 0, "engine": "seed_vc"},
+        {"max_rmse_cents": 45.0},
+    )
+    assert any(h["param_path"] == "convert.params.f0_smooth_cutoff_hz" for h in prep["repair_hints"])
+    assert not any(h["param_path"] == "convert.params.f0_method" for h in prep["repair_hints"])
+
+
+
 
 
 
