@@ -34,8 +34,12 @@ def acquire_source_audio(
     ctx: JobContext,
     preview: bool = False,
 ) -> Tuple[Path, str]:
-    """支持抖音分享口令、B站/YouTube URL (yt-dlp UTF-8) 与本地音频文件统一转为 44.1kHz WAV。"""
-    from douyin_extractor import download_douyin_audio, is_douyin_input
+    """支持抖音分享口令（可选 douyin_extractor）、B站/YouTube URL (yt-dlp UTF-8) 与本地音频文件统一转为 44.1kHz WAV。"""
+    try:
+        from douyin_extractor import download_douyin_audio, is_douyin_input
+    except ImportError:
+        download_douyin_audio = None  # type: ignore[assignment]
+        is_douyin_input = lambda _s: False  # type: ignore[assignment]
 
     t0 = time.perf_counter()
     log_banner("Stage 1a [音源获取与预处理]")
