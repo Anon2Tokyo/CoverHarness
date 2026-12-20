@@ -726,6 +726,7 @@ def analyze_phrase_routing(
     character_profile: Optional[Dict[str, Any]] = None,
     min_silence_sec: float = 0.45,
     min_phrase_sec: float = 1.8,
+    max_phrase_sec: float = 16.0,
     sections: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """
@@ -793,6 +794,67 @@ def analyze_phrase_routing(
             merged_phrases[-1][1] = seg[1]
         else:
             merged_phrases.append(list(seg))
+
+    # 防粘连切分 1：在 structure.sections 的 sparse<->dense 切换边界优先拆开（就近贴合 ±0.6s 内局部能量谷）
+    smooth_k = 5  # ~100ms 滑动平滑 RMS 用于定位自然气口/句间低谷
+    rms_smooth = (
+        np.convolve(rms, np.ones(smooth_k, dtype=np.float32) / float(smooth_k), mode="same")
+        if len(rms) >= smooth_k
+        else rms.copy()
+    )
+
+    def _find_energy_valley_sec(lo_sec: float, hi_sec: float) -> float:
+        i0 = max(0, int(round(lo_sec / 0.02)))
+        i1 = min(len(rms_smooth), int(round(hi_sec / 0.02)))
+        if i1 <= i0:
+            return 0.5 * (lo_sec + hi_sec)
+        rel_idx = int(np.argmin(rms_smooth[i0:i1]))
+        return float((i0 + rel_idx) * 0.02)
+
+    sec_split_phrases: List[List[float]] = []
+    sec_boundaries: List[float] = []
+    if sections and len(sections) > 1:
+        for k in range(len(sections) - 1):
+            t_cur = str(sections[k].get("type", ""))
+            t_nxt = str(sections[k + 1].get("type", ""))
+            if t_cur != t_nxt:
+                sec_boundaries.append(float(sections[k].get("end_sec", 0.0)))
+
+    for seg in merged_phrases:
+        cur = [list(seg)]
+        for b_sec in sec_boundaries:
+            nxt_list: List[List[float]] = []
+            for s0, e0 in cur:
+                if (b_sec - s0) >= max(min_phrase_sec, 1.5) and (e0 - b_sec) >= max(min_phrase_sec, 1.5):
+                    v_sec = _find_energy_valley_sec(max(s0 + 1.2, b_sec - 0.6), min(e0 - 1.2, b_sec + 0.6))
+                    nxt_list.append([s0, v_sec])
+                    nxt_list.append([v_sec, e0])
+                else:
+                    nxt_list.append([s0, e0])
+            cur = nxt_list
+        sec_split_phrases.extend(cur)
+
+    # 防粘连切分 2：超长连续乐句（> max_phrase_sec）按局部最低能量谷递归切分为自然乐句尺度
+    max_p = max(float(max_phrase_sec), min_phrase_sec * 2.5)
+    min_sub = max(min_phrase_sec * 2.0, min(6.0, max_p * 0.4))
+    final_phrases: List[List[float]] = []
+    queue: List[List[float]] = list(sec_split_phrases)
+    while queue:
+        s0, e0 = queue.pop(0)
+        if (e0 - s0) > max_p and (e0 - s0) >= 2.0 * min_sub:
+            # 优先在靠近中段的 [s0 + min_sub, e0 - min_sub] 搜索能量最低谷，避免切出畸短碎片
+            mid_lo = s0 + min_sub
+            mid_hi = e0 - min_sub
+            # 若整段极长（> 2 * max_p），先在 [s0 + min_sub, s0 + max_p] 内切下第一句，保证均匀推进
+            if (e0 - s0) > 2.0 * max_p:
+                mid_hi = min(mid_hi, s0 + max_p)
+            cut_sec = _find_energy_valley_sec(mid_lo, mid_hi)
+            if (cut_sec - s0) >= min_phrase_sec and (e0 - cut_sec) >= min_phrase_sec:
+                queue.insert(0, [cut_sec, e0])
+                queue.insert(0, [s0, cut_sec])
+                continue
+        final_phrases.append([s0, e0])
+    merged_phrases = final_phrases
 
     scale_p = 2.0 ** (float(target_pitch) / 12.0)
     f0_arr = np.asarray(f0_hz, dtype=np.float32) if f0_hz is not None else np.zeros(0, dtype=np.float32)
@@ -873,16 +935,30 @@ def analyze_phrase_routing(
             }
         )
 
-    # 合并相邻且推荐相同 ref_key 的乐句（间距 <= 4.0s），减少碎片切分
+    # 合并相邻且同 section_type、同推荐 ref_key、音高相近 (<=2.5st) 且总时长不超过 max_phrase_sec 的乐句
+    # 严禁跨 sparse<->dense 合并或粘连成超长巨无霸乐句（避免手动改 Key 重算路由时丢失局部高潮 F0 信息）
     consolidated: List[Dict[str, Any]] = []
     for p in phrases_out:
-        if (
-            consolidated
-            and consolidated[-1]["recommended_ref_key"] == p["recommended_ref_key"]
-            and (p["start_sec"] - consolidated[-1]["end_sec"] <= 4.0)
-        ):
+        can_merge = False
+        if consolidated:
             prev = consolidated[-1]
+            same_ref = prev["recommended_ref_key"] == p["recommended_ref_key"]
+            same_sec = prev["section_type"] == p["section_type"]
+            close_gap = (p["start_sec"] - prev["end_sec"]) <= 4.0
+            within_max = (p["end_sec"] - prev["start_sec"]) <= max_p
+            p50_a, p50_b = float(prev.get("src_f0_p50_hz") or 0.0), float(p.get("src_f0_p50_hz") or 0.0)
+            close_pitch = True
+            if p50_a > 40.0 and p50_b > 40.0:
+                close_pitch = abs(12.0 * float(np.log2(p50_b / p50_a))) <= 2.5
+            can_merge = same_ref and same_sec and close_gap and within_max and close_pitch
+        if can_merge:
+            prev = consolidated[-1]
+            prev_dur = max(0.1, prev["end_sec"] - prev["start_sec"])
+            cur_dur = max(0.1, p["end_sec"] - p["start_sec"])
+            w_prev, w_cur = prev_dur / (prev_dur + cur_dur), cur_dur / (prev_dur + cur_dur)
             prev["end_sec"] = p["end_sec"]
+            prev["src_f0_p50_hz"] = round(prev["src_f0_p50_hz"] * w_prev + p["src_f0_p50_hz"] * w_cur, 1)
+            prev["projected_f0_p50_hz"] = round(prev["projected_f0_p50_hz"] * w_prev + p["projected_f0_p50_hz"] * w_cur, 1)
             prev["projected_f0_p90_hz"] = round(max(prev["projected_f0_p90_hz"], p["projected_f0_p90_hz"]), 1)
             prev["src_f0_p90_hz"] = round(max(prev["src_f0_p90_hz"], p["src_f0_p90_hz"]), 1)
         else:

@@ -1962,6 +1962,105 @@ def test_m17_post_dsp_speaker_similarity_and_blind_pack_char_refs(tmp_path: Path
     assert args.character == "nina" and args.no_char_refs is False
 
 
+def test_m18_v42_universal_guardrails(tmp_path: Path):
+    import sys
+    import types
+    from coverharness.analyzers.features import analyze_phrase_routing
+    from coverharness.auditors import similarity_auditor
+
+    # 1. 慢歌 auto_bpm_1_32 pre-delay 上限保护（<= 45ms 按 2 的幂次折半，防止 108ms 混响脱节贴片感）
+    sr = 44100
+    t = np.linspace(0.0, 1.5, int(sr * 1.5), endpoint=False, dtype=np.float32)
+    voc = np.stack([0.2 * np.sin(2.0 * np.pi * 320.0 * t)] * 2, axis=1).astype(np.float32)
+    voc_p = tmp_path / "m18_voc.wav"
+    sf.write(str(voc_p), voc, sr, subtype="FLOAT")
+    (tmp_path / "song_profile.json").write_text(
+        json.dumps({"tempo_profile": {"measured": True, "tempo_bpm": 69.8, "pre_delay_1_32_ms": 107.5}}),
+        encoding="utf-8",
+    )
+    ctx = JobContext(job_dir=tmp_path, ffmpeg_bin="ffmpeg", ffprobe_bin="ffprobe")
+    rev_node = DSP_NODES.create("studio_reverb_send")
+    res_auto = rev_node.process(
+        ctx,
+        {"vocal_wav": voc_p, "_step_idx": 1},
+        {"engine": "convolution", "ir_preset": "studio_hall", "pre_delay_ms": "auto_bpm_1_32", "wet_level": 0.22},
+    )
+    assert res_auto["reverb_pre_delay_ms"] <= 45.0, f"慢歌 auto_bpm_1_32 应自动折半至 <=45ms，实测={res_auto['reverb_pre_delay_ms']}"
+    assert abs(res_auto["reverb_pre_delay_ms"] - 26.875) < 0.1
+    # 显式数值 pre_delay_ms 不受自动折半影响
+    res_manual = rev_node.process(
+        ctx,
+        {"vocal_wav": voc_p, "_step_idx": 2},
+        {"engine": "convolution", "ir_preset": "studio_hall", "pre_delay_ms": 60.0, "wet_level": 0.22},
+    )
+    assert abs(res_manual["reverb_pre_delay_ms"] - 60.0) < 0.01
+
+    # 2. analyze_phrase_routing 长乐句防粘连切分（跨 sparse/dense 边界 + 超长 50s 连续演唱按能量谷拆段）
+    sr_p = 22050
+    dur = 52.0
+    n_tot = int(sr_p * dur)
+    tp = np.linspace(0.0, dur, n_tot, endpoint=False, dtype=np.float32)
+    # 模拟 50s 连续演唱（中间无 >0.45s 静音，仅在 12s/26s/38s 有短促气口低谷），且 20s 处为 sparse->dense 边界
+    env = np.ones_like(tp, dtype=np.float32) * 0.22
+    env[: int(1.0 * sr_p)] = 0.0
+    env[int(51.0 * sr_p) :] = 0.0
+    for dip_s in (12.0, 20.0, 32.0, 42.0):
+        i0, i1 = int((dip_s - 0.12) * sr_p), int((dip_s + 0.12) * sr_p)
+        env[i0:i1] = 0.04
+    y_long = (env * np.sin(2.0 * np.pi * 260.0 * tp)).astype(np.float32)
+    f0_n = int(dur / 0.02)
+    f0_arr = np.full(f0_n, 260.0, dtype=np.float32)
+    voiced_arr = np.ones(f0_n, dtype=bool)
+    secs = [
+        {"type": "sparse", "start_sec": 0.0, "end_sec": 20.0},
+        {"type": "dense", "start_sec": 20.0, "end_sec": 52.0},
+    ]
+    prm = analyze_phrase_routing(
+        y_long,
+        sr_p,
+        f0_hz=f0_arr,
+        voiced_mask=voiced_arr,
+        f0_frame_sec=0.02,
+        target_pitch=0,
+        max_phrase_sec=16.0,
+        sections=secs,
+    )
+    assert prm["measured"] is True and prm["phrase_count"] >= 4, f"50s 连续演唱应自动拆为 >=4 个乐句: {prm}"
+    for p in prm["phrases"]:
+        span = p["end_sec"] - p["start_sec"]
+        assert span <= 16.5, f"拆分后单个乐句不应超过 max_phrase_sec=16s，实测={span:.2f}s ({p})"
+    # 确认 sparse 与 dense 边界处已拆开（存在 sparse 乐句与 dense 乐句）
+    sec_types = {p["section_type"] for p in prm["phrases"]}
+    assert "sparse" in sec_types and "dense" in sec_types
+
+    # 3. _load_campplus_cls 隔离外部 sys.modules['modules'] 单文件冲突
+    fake_seed_root = tmp_path / "fake_seed_vc"
+    (fake_seed_root / "modules" / "campplus").mkdir(parents=True)
+    (fake_seed_root / "modules" / "__init__.py").write_text("", encoding="utf-8")
+    (fake_seed_root / "modules" / "campplus" / "__init__.py").write_text("", encoding="utf-8")
+    (fake_seed_root / "modules" / "campplus" / "DTDNN.py").write_text(
+        "class CAMPPlus:\n    marker = 'seedvc_isolated_ok'\n", encoding="utf-8"
+    )
+    bogus_mod = types.ModuleType("modules")  # 模拟非 package 的同名冲突模块
+    orig_cached = similarity_auditor._CAMPPLUS_CLS
+    orig_sys_mod = sys.modules.get("modules")
+    try:
+        similarity_auditor._CAMPPLUS_CLS = None
+        sys.modules["modules"] = bogus_mod
+        cls = similarity_auditor._load_campplus_cls(fake_seed_root)
+        assert getattr(cls, "marker", None) == "seedvc_isolated_ok"
+        assert sys.modules.get("modules") is bogus_mod, "加载完成后应无损恢复原 sys.modules['modules']"
+    finally:
+        similarity_auditor._CAMPPLUS_CLS = orig_cached
+        if orig_sys_mod is not None:
+            sys.modules["modules"] = orig_sys_mod
+        else:
+            sys.modules.pop("modules", None)
+        if str(fake_seed_root) in sys.path:
+            sys.path.remove(str(fake_seed_root))
+
+
+
 
 
 

@@ -337,13 +337,20 @@ class StudioReverbSendNode(DspNodePlugin):
         if wet_level <= 0.001:
             shutil.copy2(in_wav, out_wav)
             return {
-            **inputs,
-            "dry_vocal_wav": inputs.get("dry_vocal_wav") or in_wav,
-            "vocal_wav": out_wav,
-        }
+                **inputs,
+                "dry_vocal_wav": inputs.get("dry_vocal_wav") or in_wav,
+                "vocal_wav": out_wav,
+                "reverb_pre_delay_ms": 0.0,
+            }
 
         engine = str(params.get("engine", "convolution" if (params.get("ir_preset") or params.get("ir_path")) else "algorithmic")).lower()
-        pre_delay_ms = _resolve_bpm_ms(ctx, params.get("pre_delay_ms", 30.0), default_ms=30.0)
+        raw_pre_delay = params.get("pre_delay_ms", 30.0)
+        pre_delay_ms = _resolve_bpm_ms(ctx, raw_pre_delay, default_ms=30.0)
+        max_auto_pre_delay_ms = float(params.get("max_auto_pre_delay_ms", 45.0))
+        if isinstance(raw_pre_delay, str) and raw_pre_delay.startswith("auto_bpm_") and max_auto_pre_delay_ms > 0:
+            # 慢歌 1/32 音符常高达 95-130ms，会导致混响与人声干湿脱节（贴片感）；自动按 2 的幂次折半锁入贴耳节奏同步甜区
+            while pre_delay_ms > max_auto_pre_delay_ms and pre_delay_ms > 15.0:
+                pre_delay_ms *= 0.5
         hp_hz = float(params.get("hp_hz", 220.0))
         lp_hz = float(params.get("lp_hz", 5500.0))
         duck_enabled = bool(params.get("duck_enabled", False))
@@ -461,6 +468,7 @@ class StudioReverbSendNode(DspNodePlugin):
             **inputs,
             "dry_vocal_wav": inputs.get("dry_vocal_wav") or in_wav,
             "vocal_wav": out_wav,
+            "reverb_pre_delay_ms": round(pre_delay_ms, 3),
         }
 
 
@@ -543,10 +551,10 @@ class StereoDelaySendNode(DspNodePlugin):
         if wet_level <= 0.001:
             shutil.copy2(in_wav, out_wav)
             return {
-            **inputs,
-            "dry_vocal_wav": inputs.get("dry_vocal_wav") or in_wav,
-            "vocal_wav": out_wav,
-        }
+                **inputs,
+                "dry_vocal_wav": inputs.get("dry_vocal_wav") or in_wav,
+                "vocal_wav": out_wav,
+            }
 
         mode = str(params.get("mode", "mono")).lower()
         delay_ms = _resolve_bpm_ms(ctx, params.get("delay_ms", 240.0), default_ms=240.0)

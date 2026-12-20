@@ -16,6 +16,48 @@ from ..env import CAMPPLUS_CKPT, SEED_VC_DIR
 from ..interfaces import AuditorPlugin, JobContext
 from ..registry import AUDITORS
 
+_CAMPPLUS_CLS = None
+
+
+def _load_campplus_cls(seed_vc_dir: Path):
+    """安全加载 Seed-VC 的 CAMPPlus 类，防止与 audio_separator/demucs 等依赖在 sys.modules 中注入的同名顶层 `modules` 冲突。"""
+    global _CAMPPLUS_CLS
+    if _CAMPPLUS_CLS is not None:
+        return _CAMPPLUS_CLS
+
+    seedvc_str = str(seed_vc_dir)
+    if seedvc_str not in sys.path:
+        sys.path.insert(0, seedvc_str)
+    elif sys.path[0] != seedvc_str:
+        sys.path.remove(seedvc_str)
+        sys.path.insert(0, seedvc_str)
+
+    seed_modules_dir = str((seed_vc_dir / "modules").resolve()).lower()
+    existing = sys.modules.get("modules")
+    needs_swap = False
+    if existing is not None:
+        existing_paths = [str(Path(p).resolve()).lower() for p in getattr(existing, "__path__", [])]
+        if not existing_paths or seed_modules_dir not in existing_paths:
+            needs_swap = True
+
+    stashed: Dict[str, Any] = {}
+    if needs_swap:
+        for k in list(sys.modules.keys()):
+            if k == "modules" or k.startswith("modules."):
+                stashed[k] = sys.modules.pop(k)
+
+    try:
+        from modules.campplus.DTDNN import CAMPPlus  # type: ignore
+
+        _CAMPPLUS_CLS = CAMPPlus
+        return _CAMPPLUS_CLS
+    finally:
+        if stashed:
+            for k in list(sys.modules.keys()):
+                if k == "modules" or k.startswith("modules."):
+                    sys.modules.pop(k, None)
+            sys.modules.update(stashed)
+
 
 @AUDITORS.register("speaker_similarity_auditor")
 class SpeakerSimilarityAuditor(AuditorPlugin):
@@ -75,10 +117,7 @@ class SpeakerSimilarityAuditor(AuditorPlugin):
             import torch
             import torchaudio
 
-            seedvc_str = str(SEED_VC_DIR)
-            if seedvc_str not in sys.path:
-                sys.path.insert(0, seedvc_str)
-            from modules.campplus.DTDNN import CAMPPlus
+            CAMPPlus = _load_campplus_cls(SEED_VC_DIR)
 
             device = "cuda" if torch.cuda.is_available() else "cpu"
             model = CAMPPlus(feat_dim=80, embedding_size=192)

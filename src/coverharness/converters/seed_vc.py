@@ -559,15 +559,27 @@ class SeedVcConverter(ConverterPlugin):
         work_root = ctx.job_dir / f"seedvc_work_{output_wav.stem}"
         work_root.mkdir(parents=True, exist_ok=True)
 
-        # 模式 A：逐句「F0 × H1-H2」双维自动参考路由（每档参考仅加载 1 次模型）
-        if auto_ref_routing and not scoped_ranges:
-            routed_spans = _resolve_phrase_routing_spans(
-                ctx=ctx,
-                source_wav=source_wav,
-                character_profile=character_profile,
-                pitch=pitch,
-                allowed_ref_keys=list(allowed_refs) if isinstance(allowed_refs, list) else None,
-            )
+        # 模式 A：声明式 custom_ref_spans 或逐句「F0 × H1-H2」双维自动参考路由（每档参考仅加载 1 次模型）
+        custom_ref_spans = base_params.get("custom_ref_spans")
+        if (custom_ref_spans or auto_ref_routing) and not scoped_ranges:
+            if isinstance(custom_ref_spans, list) and custom_ref_spans:
+                routed_spans = [
+                    {
+                        "type": str(sp.get("ref_key") or sp.get("type") or "default"),
+                        "start_sec": float(sp["start_sec"]),
+                        "end_sec": float(sp["end_sec"]),
+                    }
+                    for sp in custom_ref_spans
+                    if float(sp.get("end_sec", 0.0)) > float(sp.get("start_sec", 0.0))
+                ]
+            else:
+                routed_spans = _resolve_phrase_routing_spans(
+                    ctx=ctx,
+                    source_wav=source_wav,
+                    character_profile=character_profile,
+                    pitch=pitch,
+                    allowed_ref_keys=list(allowed_refs) if isinstance(allowed_refs, list) else None,
+                )
             if routed_spans:
                 grouped_refs: Dict[str, List[Tuple[float, float]]] = {}
                 for sp in routed_spans:
