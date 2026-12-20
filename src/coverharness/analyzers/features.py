@@ -875,3 +875,108 @@ def analyze_phrase_routing(
         "ref_buckets": ref_buckets,
         "phrases": consolidated,
     }
+
+
+def analyze_harmony_polyphony(bg_mono, sr: int) -> Dict[str, Any]:
+    """
+    评估和声轨 (backing_vocals.wav) 的多声部/复调复杂度，判断能否安全送入单音人声转换模型 (Seed-VC / RVC)。
+    原理：在活跃和声帧上计算功率锐化 Chroma 分布，统计同时出现的强音级数与有效音级困惑度 (exp(H))：
+      - 单声部干净和声：主音级集中 (eff_pcs ~ 1.1-2.0, polyphony_score < 0.42) -> convert_harmony_safe=True
+      - 多声部和弦/男女混声合唱：多个音级同时高能量 (eff_pcs >= 2.6, polyphony_score >= 0.42) -> convert_harmony_safe=False
+    """
+    import librosa
+    import numpy as np
+
+    if bg_mono is None or len(bg_mono) < max(4096, sr // 2):
+        return {
+            "measured": False,
+            "polyphony_score": 0.0,
+            "active_pitch_classes_median": 0.0,
+            "effective_pitch_classes_median": 0.0,
+            "multi_voice_frame_pct": 0.0,
+            "convert_harmony_safe": False,
+            "reason": "和声轨过短或为空",
+        }
+
+    y_22k = librosa.resample(bg_mono.astype(np.float32), orig_sr=sr, target_sr=22050) if sr != 22050 else bg_mono.astype(np.float32)
+    n_fft = 4096
+    hop = 1024
+    if len(y_22k) < n_fft:
+        return {
+            "measured": False,
+            "polyphony_score": 0.0,
+            "active_pitch_classes_median": 0.0,
+            "effective_pitch_classes_median": 0.0,
+            "multi_voice_frame_pct": 0.0,
+            "convert_harmony_safe": False,
+            "reason": "和声轨帧数不足",
+        }
+
+    rms = librosa.feature.rms(y=y_22k, frame_length=n_fft, hop_length=hop)[0]
+    rms_th = max(float(np.percentile(rms, 85)) * 0.22, 0.008)
+    active_idx = np.where(rms >= rms_th)[0]
+    if len(active_idx) < 4:
+        return {
+            "measured": False,
+            "polyphony_score": 0.0,
+            "active_pitch_classes_median": 0.0,
+            "effective_pitch_classes_median": 0.0,
+            "multi_voice_frame_pct": 0.0,
+            "convert_harmony_safe": False,
+            "reason": "无足够活跃和声唱段",
+        }
+
+    chroma = librosa.feature.chroma_stft(y=y_22k, sr=22050, n_fft=n_fft, hop_length=hop)
+    n_f = min(chroma.shape[1], len(rms))
+    active_idx = active_idx[active_idx < n_f]
+    if len(active_idx) < 4:
+        return {
+            "measured": False,
+            "polyphony_score": 0.0,
+            "active_pitch_classes_median": 0.0,
+            "effective_pitch_classes_median": 0.0,
+            "multi_voice_frame_pct": 0.0,
+            "convert_harmony_safe": False,
+            "reason": "无足够活跃和声帧",
+        }
+
+    # 抽样上限 500 帧保持 CPU 极速
+    if len(active_idx) > 500:
+        active_idx = active_idx[np.linspace(0, len(active_idx) - 1, 500, dtype=int)]
+
+    # 平方锐化突出真实声部基音、压低单音高次谐波微弱溢出
+    c_act = np.maximum(chroma[:, active_idx].astype(np.float64), 0.0) ** 2
+    col_max = np.max(c_act, axis=0) + 1e-12
+    col_sum = np.sum(c_act, axis=0) + 1e-12
+
+    strong_counts = np.sum(c_act >= (0.28 * col_max[None, :]), axis=0).astype(np.float64)
+    probs = c_act / col_sum[None, :]
+    entropy = -np.sum(probs * np.log(probs + 1e-12), axis=0)
+    eff_pcs = np.exp(entropy)
+
+    med_strong = float(np.median(strong_counts))
+    med_eff = float(np.median(eff_pcs))
+    multi_frac = float(np.mean(strong_counts >= 2.0))
+
+    poly_score = float(
+        np.clip(
+            ((med_eff - 1.45) / 2.35) * 0.55 + ((med_strong - 1.0) / 2.0) * 0.30 + multi_frac * 0.25,
+            0.0,
+            1.0,
+        )
+    )
+    safe = bool(poly_score < 0.42 and multi_frac < 0.45)
+    reason = (
+        "和声轨以干净单声部为主，可安全开启 convert_harmony=true 转成角色自唱和声"
+        if safe
+        else "检测到明显多声部和弦/混声叠唱，强行转单音模型易劈音，建议保留原唱移调和声并 M/S 摆至两侧"
+    )
+    return {
+        "measured": True,
+        "polyphony_score": round(poly_score, 3),
+        "active_pitch_classes_median": round(med_strong, 2),
+        "effective_pitch_classes_median": round(med_eff, 2),
+        "multi_voice_frame_pct": round(multi_frac * 100.0, 1),
+        "convert_harmony_safe": safe,
+        "reason": reason,
+    }

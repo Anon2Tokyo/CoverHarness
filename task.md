@@ -22,7 +22,7 @@
 | **M5** | 歌唱神经质检与 MixCritic 自愈闭环 | PSR/相位/混音后复检、`SingMOS-Pro`、`Audiobox`、结构化修复提示 | `[x] 已完成` |
 | **M6** | 逐句「F0 × H1-H2」双维参考自动路由 | 乐句级音高+闭合度双维匹配 `soft/mid/belt/high`，告别高潮偏素与假声误切怒音 | `[x] 已完成` |
 | **M7** | 可选并行压缩增厚节点 `parallel_vocal_crush` | 1176 风格中低频并行重压 + 偶次谐波增厚，按曲风按需开关，零抒情歌副作用 | `[x] 已完成` |
-| **M8** | 跨性别八度解耦与和声多声部防劈音诊断 | 自动计算男↔女高/低八度伴奏无损解耦方案，量化和声多声部转换风险 | `[ ] 待开始` |
+| **M8** | 跨性别八度解耦与和声多声部防劈音诊断 | 自动计算男↔女高/低八度伴奏无损解耦方案，量化和声多声部转换风险 | `[x] 已完成` |
 | **M9** | 多参考声纹审计与引擎感知修复闭环 | 按段对齐实际参考干声消除误报；全部审计器精准感知 `seed_vc` vs `rvc_v2` | `[ ] 待开始` |
 | **M10** | 全自动参考提取 `extract-refs` + 文档与回归测试 | 一键从角色无损素材按 F0×H1-H2 四象限切出四档参考，补齐单测与 `SKILL.md` | `[ ] 待开始` |
 
@@ -198,15 +198,15 @@
 
 ## M8：跨性别八度解耦与和声多声部防劈音诊断
 
-- [ ] **M8.1 跨性别/大跨度八度解耦建议**
+- [x] **M8.1 跨性别/大跨度八度解耦建议**
   - 文件：`src/coverharness/analyzers/acoustic_profiler.py`
   - 改动：
     - 在 `pitch_profile` 中，当推荐移调跨度 `abs(rec_vocal_pitch) >= 5` 或存在显著男女跨度时，自动额外计算对称的八度解耦候选方案（`octave_relief_options`：枚举使伴奏移调落在 `[-2, +2]` 内的 `vocal_pitch = inst_pitch ± 12`，给出 `projected_p10/p50/p90`、`below_comfort_min_pct`、`above_ceiling_pct` 与伴奏移调失真风险），供 AI Agent 在《发如雪》《富士山下》等跨性别翻唱时一键选出伴奏近零移调方案。
-- [ ] **M8.2 和声多声部风险检测（`harmony_polyphony_risk`）**
+- [x] **M8.2 和声多声部风险检测（`harmony_polyphony_risk`）**
   - 文件：`src/coverharness/analyzers/features.py`、`src/coverharness/analyzers/acoustic_profiler.py`
   - 改动：
     - 新增 `analyze_harmony_polyphony(bg_mono, sr)`：在活跃和声帧计算 Chroma 活跃音级熵/有效音级数、频谱谐波多峰复杂度，输出 `polyphony_score`（0–1）、`active_pitch_classes_median`、`convert_harmony_safe: bool` 与建议原因，写入 `song_profile.json["harmony_profile"]`。
-- [ ] **M8.3 验收与单测**
+- [x] **M8.3 验收与单测**
   - 新增 M8 单元测试：验证男低音（`130Hz`）对女高音目标自动给出 `+12 / inst=0` 八度解耦建议；验证单音纯正弦和声判定 `convert_harmony_safe=True`，三和弦复调和声判定 `convert_harmony_safe=False`。
 
 ---

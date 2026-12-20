@@ -1331,6 +1331,63 @@ def test_m7_parallel_vocal_crush_dsp_node(tmp_path: Path):
     assert sib_out <= sib_in * 1.05, f"8kHz 齿音不应被并行通道放大: in={sib_in:.2f}, out={sib_out:.2f}"
 
 
+def test_m8_octave_relief_and_harmony_polyphony_risk(tmp_path: Path):
+    from coverharness.analyzers.features import analyze_harmony_polyphony
+
+    sr = 44100
+    dur = 3.0
+    t = np.linspace(0.0, dur, int(sr * dur), endpoint=False, dtype=np.float32)
+
+    # 1. 和声多声部风险检测：单音干净和声 -> safe=True；C 大三和弦复调和声 -> safe=False
+    mono_harm = (
+        0.18 * np.sin(2.0 * np.pi * 330.0 * t)
+        + 0.09 * np.sin(2.0 * np.pi * 660.0 * t)
+        + 0.05 * np.sin(2.0 * np.pi * 990.0 * t)
+    ).astype(np.float32)
+    poly_harm = (
+        0.14 * np.sin(2.0 * np.pi * 261.63 * t)  # C4
+        + 0.14 * np.sin(2.0 * np.pi * 329.63 * t)  # E4
+        + 0.14 * np.sin(2.0 * np.pi * 392.00 * t)  # G4
+        + 0.12 * np.sin(2.0 * np.pi * 493.88 * t)  # B4
+    ).astype(np.float32)
+
+    r_mono = analyze_harmony_polyphony(mono_harm, sr)
+    r_poly = analyze_harmony_polyphony(poly_harm, sr)
+    assert r_mono["measured"] is True and r_mono["convert_harmony_safe"] is True, f"单音和声应判安全: {r_mono}"
+    assert r_poly["measured"] is True and r_poly["convert_harmony_safe"] is False, f"四声部复调和声应判高风险: {r_poly}"
+    assert r_poly["polyphony_score"] > r_mono["polyphony_score"] + 0.25
+
+    # 2. 跨性别大跨度八度解耦：男低中音 (165Hz~260Hz) 对女高音目标 (target_p50=430Hz)
+    dur_s = 6.0
+    ts = np.linspace(0.0, dur_s, int(sr * dur_s), endpoint=False, dtype=np.float32)
+    male_voc = np.where(
+        ts < 3.0,
+        0.18 * np.sin(2.0 * np.pi * 175.0 * ts),
+        0.18 * np.sin(2.0 * np.pi * 245.0 * ts),
+    ).astype(np.float32)
+    sf.write(str(tmp_path / "clean_vocals.wav"), male_voc, sr, subtype="FLOAT")
+    sf.write(str(tmp_path / "backing_vocals.wav"), poly_harm, sr, subtype="FLOAT")
+
+    ctx = JobContext(job_dir=tmp_path, ffmpeg_bin="ffmpeg", ffprobe_bin="ffprobe")
+    char_prof = {
+        "character": "female_high",
+        "vocal_range": {
+            "comfortable_min_hz": 250.0,
+            "target_p50_hz": 430.0,
+            "target_p90_hz": 620.0,
+            "ceiling_hz": 784.0,
+        },
+    }
+    rep = ANALYZERS.create("acoustic_profiler").analyze(ctx, character_profile=char_prof)
+    opts = rep["pitch_profile"]["octave_relief_options"]
+    assert len(opts) >= 1, "跨性别大跨度应生成 octave_relief_options"
+    top = opts[0]
+    assert -2 <= top["inst_pitch"] <= 2 and top["vocal_pitch"] - top["inst_pitch"] == 12
+    assert top["safe"] is True
+    assert rep["harmony_profile"]["present"] is True and rep["harmony_profile"]["convert_harmony_safe"] is False
+
+
+
 
 
 

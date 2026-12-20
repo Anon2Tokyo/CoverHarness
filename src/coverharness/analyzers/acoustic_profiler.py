@@ -13,6 +13,7 @@ from ..interfaces import AnalyzerPlugin, JobContext
 from ..registry import ANALYZERS
 from .features import (
     analyze_erb_masking,
+    analyze_harmony_polyphony,
     analyze_master_fingerprint,
     analyze_phrase_routing,
     analyze_sibilance_and_breath,
@@ -319,11 +320,47 @@ class AcousticProfilerAnalyzer(AnalyzerPlugin):
             relief_p90 = p90 * (2.0 ** (relief_pitch / 12.0))
             relief_low_pct = float(np.mean((vf0 * (2.0 ** (relief_pitch / 12.0))) < comfort_min) * 100.0)
             wide_range_pinched = bool(relief_low_pct > 15.0)
+
+            # M8.1: 跨性别 / 大跨度八度解耦候选方案（让伴奏移调保持在 [-2, +2] 近无损区间，人声走 ±12 八度）
+            octave_relief_options: List[Dict[str, Any]] = []
+            if abs(rec_vocal_pitch) >= 5 or abs(rec_inst_pitch) >= 3 or low_register_pct > 15.0:
+                oct_dirs = [12] if shift_p50 >= 2.0 else ([-12] if shift_p50 <= -2.0 else [12, -12])
+                cands_scored = []
+                for oct_shift in oct_dirs:
+                    for inst_c in (-2, -1, 0, 1, 2):
+                        voc_c = oct_shift + inst_c
+                        sc = 2.0 ** (voc_c / 12.0)
+                        c_p10 = p10 * sc
+                        c_p50 = p50 * sc
+                        c_p90 = p90 * sc
+                        c_low = float(np.mean((vf0 * sc) < comfort_min) * 100.0)
+                        c_high = float(np.mean((vf0 * sc) > ceiling_hz) * 100.0)
+                        c_p50_err = abs(12.0 * math.log2(max(c_p50, 1.0) / max(target_p50, 1.0)))
+                        rank_cost = c_high * 3.0 + c_low * 1.5 + c_p50_err * 2.0 + abs(inst_c) * 1.8
+                        cands_scored.append(
+                            (
+                                rank_cost,
+                                {
+                                    "vocal_pitch": int(voc_c),
+                                    "inst_pitch": int(inst_c),
+                                    "projected_p10_hz": round(c_p10, 1),
+                                    "projected_p50_hz": round(c_p50, 1),
+                                    "projected_p90_hz": round(c_p90, 1),
+                                    "below_comfort_min_pct": round(c_low, 1),
+                                    "above_ceiling_pct": round(c_high, 1),
+                                    "safe": bool(c_high <= 8.0 and c_low <= 20.0),
+                                    "inst_distortion_risk": "none" if inst_c == 0 else "low",
+                                },
+                            )
+                        )
+                cands_scored.sort(key=lambda x: x[0])
+                octave_relief_options = [item for _, item in cands_scored[:3]]
         else:
             p10 = p50 = p90 = p95 = proj_p10 = proj_p50 = proj_p90 = 0.0
             rec_vocal_pitch = rec_inst_pitch = max_safe_pitch = relief_pitch = relief_inst_pitch = 0
             low_register_pct = relief_p10 = relief_p90 = relief_low_pct = 0.0
             wide_range_pinched = False
+            octave_relief_options = []
 
         pitch_profile = {
             "f0_backend": f0_backend,
@@ -348,6 +385,7 @@ class AcousticProfilerAnalyzer(AnalyzerPlugin):
             "relief_projected_p90_hz": round(relief_p90, 1),
             "relief_below_comfort_min_pct": round(relief_low_pct, 1),
             "wide_range_pinched": wide_range_pinched,
+            "octave_relief_options": octave_relief_options,
             "vibrato": vibrato_global,
         }
 
@@ -549,14 +587,23 @@ class AcousticProfilerAnalyzer(AnalyzerPlugin):
         # 4. 原唱干声 4 频段频谱轮廓
         spectral_profile = _band_energies_db(voc_m, sr)
 
-        # 5. 和声轨存在性检测
-        harmony_profile = {"present": False, "rms_db": -90.0}
+        # 5. 和声轨存在性与多声部复调转换风险检测 (M8.2)
+        harmony_profile: Dict[str, Any] = {
+            "present": False,
+            "rms_db": -90.0,
+            "convert_harmony_safe": False,
+            "polyphony_score": 0.0,
+        }
         if ctx.backing_vocals_wav.is_file():
-            bg_y, _ = sf.read(str(ctx.backing_vocals_wav), dtype="float32")
-            bg_rms = float(np.sqrt(np.mean(_to_mono(bg_y) ** 2)))
+            bg_y, bg_sr = sf.read(str(ctx.backing_vocals_wav), dtype="float32")
+            bg_m = _to_mono(bg_y)
+            bg_rms = float(np.sqrt(np.mean(bg_m ** 2)))
+            present = bg_rms > 0.008
+            poly = analyze_harmony_polyphony(bg_m, bg_sr) if present else {}
             harmony_profile = {
-                "present": bg_rms > 0.008,
+                "present": present,
                 "rms_db": round(_db(bg_rms), 2),
+                **poly,
             }
 
         return {
