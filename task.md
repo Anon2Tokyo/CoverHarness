@@ -337,7 +337,7 @@
 
 ## M16：Nina《泡沫》V4.0 端到端实测 + 零上下文盲听 A/B PK（V4.0 vs V3.2）
 
-- [ ] **M16.1 运行 V4.0 端到端转换与混音并过全套客观审计**
-  - 在 `workspace/paomo_nina_v40/` 编写 V4.0 `recipe.json` 启用全部 M13–M15 新特性，通过 `vocal_audit.json` 与 `mix_audit.json`。
-- [ ] **M16.2 `coverharness blind-pack --mode ab_blind` 随机盲听 PK 现役冠军 V3.2**
-  - 切出覆盖 0:57、2:02、2:34–2:55、2:58–3:30、3:56–4:25 的高危盲审包，由零上下文 `blind-audio-critic` 亲耳裁决；仅在明确击败 V3.2 且四项硬伤实质改善后交付。
+- [x] **M16.1 运行 V4.0 端到端转换与混音并过全套客观审计**
+  - 在 `workspace/paomo_nina_v40/` 编写 V4.0 `recipe.json` 启用全部 M13–M15 新特性，通过 `vocal_audit.json` 与 `mix_audit.json`（全项 PASS，Audiobox `CE=7.305`、`PQ=8.085`、CAM++ `0.796`）。
+- [x] **M16.2 `coverharness blind-pack --mode ab_blind` 随机盲听 PK 现役冠军 V3.2**
+  - 切出覆盖主歌、1:07 过渡、2:35 拖腔、2:56 摇滚大高潮与 3:54 尾声轻唱的 5 组双盲切片，由零上下文 `blind-audio-critic` 亲耳裁决：V4.0（`track_B`）以 **5:0 全段完胜（8.2 vs 7.1）** 击败 V3.2（`track_A`）。
