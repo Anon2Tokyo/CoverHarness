@@ -296,3 +296,58 @@ def test_p1_pitch_auditor_windowed_roughness_and_dynamic_deesser(tmp_path: Path)
         ctx, {"source_wav": src_wav, "converted_wav": Path(deess_state["vocal_wav"])}
     )
     assert art_after["metrics"]["sibilance_6k_9k_crest_db"] < art_before["metrics"]["sibilance_6k_9k_crest_db"] - 2.0
+
+
+def test_p2_spectral_pocket_vi_matcher_and_separation_auditor(tmp_path: Path):
+    sr = 44100
+    dur = 2.0
+    t = np.linspace(0.0, dur, int(sr * dur), endpoint=False, dtype=np.float32)
+
+    voc = (0.30 * np.sin(2 * np.pi * 1000.0 * t)).astype(np.float32)
+    voc_st = np.stack([voc, voc], axis=1)
+    # 伴奏在中频 1000Hz (Mid) 与人声重叠，Side=2200Hz 独立
+    mid_i = 0.25 * np.sin(2 * np.pi * 1000.0 * t)
+    side_i = 0.25 * np.sin(2 * np.pi * 2200.0 * t)
+    inst_st = np.stack([mid_i + side_i, mid_i - side_i], axis=1).astype(np.float32)
+    inst_bleed = inst_st + 0.12 * voc_st  # 人为注入原唱中频残留
+
+    voc_wav = tmp_path / "clean_vocals.wav"
+    inst_wav = tmp_path / "instrumental_base.wav"
+    bleed_wav = tmp_path / "inst_bleed.wav"
+    in_wav = tmp_path / "01_input.wav"
+    sf.write(str(voc_wav), voc_st, sr, subtype="FLOAT")
+    sf.write(str(inst_wav), inst_st, sr, subtype="FLOAT")
+    sf.write(str(bleed_wav), inst_bleed, sr, subtype="FLOAT")
+    sf.write(str(in_wav), voc_st + inst_st, sr, subtype="FLOAT")
+
+    (tmp_path / "song_profile.json").write_text(
+        json.dumps({"structure": {"sections": [{"type": "dense", "start_sec": 0.0, "end_sec": 2.0, "has_vocal": True}]}}),
+        encoding="utf-8",
+    )
+    ctx = JobContext(job_dir=tmp_path, ffmpeg_bin="ffmpeg", ffprobe_bin="ffprobe")
+
+    # 1. separation_auditor 应抓出原唱同相残留
+    sep_aud = AUDITORS.create("separation_auditor")
+    rep_bleed = sep_aud.audit(ctx, {"input_wav": in_wav, "vocal_wav": voc_wav, "inst_wav": bleed_wav})
+    assert rep_bleed["metrics"]["bleed_measured"] is True
+    assert rep_bleed["metrics"]["inst_vocal_bleed_corr"] > 0.2
+
+    # 2. section_vi_matcher
+    vi_state = DSP_NODES.create("section_vi_matcher").process(
+        ctx,
+        {"vocal_wav": voc_wav, "inst_wav": inst_wav, "_step_idx": 1},
+        {"brightness_offset_db": -1.5, "max_adj_db": 3.0},
+    )
+    assert Path(vi_state["vocal_wav"]).is_file()
+
+    # 3. spectral_pocket_mix (16-band M/S dynamic EQ)
+    pocket_state = DSP_NODES.create("spectral_pocket_mix").process(
+        ctx,
+        {"vocal_wav": Path(vi_state["vocal_wav"]), "inst_wav": inst_wav},
+        {"vocal_gain_db": 0.0, "inst_gain_db": 0.0, "max_duck_db": 2.5},
+    )
+    pm_wav = Path(pocket_state["pre_master_wav"])
+    assert pm_wav.is_file()
+    y_pm, _ = sf.read(str(pm_wav), dtype="float32")
+    side_pm = 0.5 * (y_pm[:, 0] - y_pm[:, 1])
+    assert float(np.sqrt(np.mean(side_pm ** 2))) > 0.10, "16 频带 M/S 挖槽应完整保留 Side 立体声宽度"

@@ -390,8 +390,23 @@ def cmd_mix(args: argparse.Namespace) -> None:
     if inst_pitch != 0:
         state = DSP_NODES.create("inst_pitch_shift").process(ctx, state, {"semitones": inst_pitch})
 
-    # 3. 伴奏三频段侧链闪避混音
-    state = DSP_NODES.create("sidechain_mix").process(ctx, state, mix_cfg["balance"])
+    # 2.5 可选 K-Weighted 分段落 V/I 感知响度对齐
+    balance_cfg = mix_cfg["balance"]
+    if balance_cfg.get("vi_match_enabled", False):
+        state = DSP_NODES.create("section_vi_matcher").process(
+            ctx,
+            {**state, "_step_idx": 90},
+            {
+                "brightness_offset_db": float(balance_cfg.get("vi_brightness_offset_db", 0.0)),
+                "max_adj_db": float(balance_cfg.get("vi_max_adj_db", 3.5)),
+            },
+        )
+
+    # 3. 混音节点（支持 multiband_ms 16 频带动态挖槽 或 sidechain_mix 三频 M/S 侧链）
+    if str(balance_cfg.get("sidechain_mode", "")).lower() == "multiband_ms":
+        state = DSP_NODES.create("spectral_pocket_mix").process(ctx, state, balance_cfg)
+    else:
+        state = DSP_NODES.create("sidechain_mix").process(ctx, state, balance_cfg)
 
     # 4. 两遍线性响度标准化与导出
     master_cfg = mix_cfg["master"]

@@ -168,6 +168,15 @@ def acquire_source_audio(
 
     ctx.song_title = song_title
     clip_dur = get_audio_duration(ctx.input_wav, ctx.ffprobe_bin) or 0.0
+    try:
+        from ..auditors.separation_auditor import inspect_audio_source_quality
+
+        sq = inspect_audio_source_quality(ctx.input_wav)
+        ctx.metadata["source_quality"] = sq
+        if sq.get("is_low_bitrate_suspect"):
+            print(f"[!] 输入音源有效高频截止约 {sq['effective_cutoff_hz']:.0f}Hz（疑似低码率压缩音频）")
+    except Exception:
+        pass
     print(f"[✓] 音源就绪: {song_title} ({clip_dur:.2f}s) | 耗时: {time.perf_counter() - t0:.2f}s")
     return ctx.input_wav, song_title
 

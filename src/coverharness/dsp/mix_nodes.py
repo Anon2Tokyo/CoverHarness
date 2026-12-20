@@ -317,3 +317,195 @@ class TwoPassLoudnormNode(DspNodePlugin):
             )
 
         return {**inputs, "output_mp3": output_mp3, "output_flac": output_flac}
+
+
+def _k_weighted_rms_db(y, sr: int) -> float:
+    """ITU-R BS.1770 风格 K-weighting 感知响度近似（防跨性别翻唱机械对齐裸 RMS 导致女声过冲）。"""
+    import math
+    import numpy as np
+    from scipy.signal import butter, sosfilt
+
+    if len(y) < 512:
+        return -90.0
+    nyq = sr * 0.5
+    # 1. 高通 60Hz 过滤次声波  2. 2-5kHz 轻微感知加权
+    sos_hp = butter(2, min(60.0 / nyq, 0.4), btype="high", output="sos")
+    yk = sosfilt(sos_hp, y).astype(np.float32)
+    sos_pres = butter(2, [1500.0 / nyq, min(5000.0 / nyq, 0.9)], btype="band", output="sos")
+    yp = sosfilt(sos_pres, yk).astype(np.float32)
+    y_weighted = yk + 0.45 * yp
+    rms = float(np.sqrt(np.mean(y_weighted ** 2)))
+    return 20.0 * math.log10(max(rms, 1e-9))
+
+
+@DSP_NODES.register("section_vi_matcher")
+class SectionViMatcherNode(DspNodePlugin):
+    """K-Weighted 分段落 V/I 感知响度对齐节点（按原曲主歌/副歌 V/I 动态自动生成平滑增益包络）"""
+
+    description = "K-Weighted 分段落 V/I 感知响度自动对齐 (brightness_offset_db / max_adj_db)"
+
+    def process(self, ctx: JobContext, inputs: Dict[str, Any], params: Dict[str, Any]) -> Dict[str, Any]:
+        import shutil
+        import numpy as np
+        import soundfile as sf
+
+        voc_wav = Path(inputs["vocal_wav"])
+        inst_wav = Path(inputs.get("inst_wav", ctx.instrumental_base_wav))
+        out_wav = ctx.job_dir / f"dsp_{inputs.get('_step_idx', 0):02d}_vi_match.wav"
+
+        if not (ctx.song_profile_path.is_file() and ctx.clean_vocals_wav.is_file() and inst_wav.is_file()):
+            shutil.copy2(voc_wav, out_wav)
+            return {**inputs, "vocal_wav": out_wav}
+
+        prof = json.loads(ctx.song_profile_path.read_text(encoding="utf-8"))
+        sections = [s for s in (prof.get("structure", {}).get("sections") or []) if s.get("has_vocal")]
+        if not sections:
+            shutil.copy2(voc_wav, out_wav)
+            return {**inputs, "vocal_wav": out_wav}
+
+        brightness_offset_db = float(params.get("brightness_offset_db", 0.0))
+        max_adj_db = abs(float(params.get("max_adj_db", 3.5)))
+
+        voc_y, sr = sf.read(str(voc_wav), dtype="float32")
+        orig_v, ov_sr = sf.read(str(ctx.clean_vocals_wav), dtype="float32")
+        inst_y, isr = sf.read(str(inst_wav), dtype="float32")
+        if voc_y.ndim == 1:
+            voc_y = np.stack([voc_y, voc_y], axis=1)
+        vm = voc_y.mean(axis=1)
+        ovm = orig_v.mean(axis=1) if orig_v.ndim > 1 else orig_v
+        im = inst_y.mean(axis=1) if inst_y.ndim > 1 else inst_y
+
+        n_samples = len(vm)
+        gain_db_curve = np.zeros(n_samples, dtype=np.float32)
+        for sec in sections:
+            s0 = max(0, int(round(float(sec["start_sec"]) * sr)))
+            s1 = min(n_samples, int(round(float(sec["end_sec"]) * sr)))
+            if s1 - s0 < int(sr * 0.4):
+                continue
+            ov0, ov1 = min(len(ovm), int(round(float(sec["start_sec"]) * ov_sr))), min(len(ovm), int(round(float(sec["end_sec"]) * ov_sr)))
+            i0, i1 = min(len(im), int(round(float(sec["start_sec"]) * isr))), min(len(im), int(round(float(sec["end_sec"]) * isr)))
+            if ov1 - ov0 < 512 or i1 - i0 < 512:
+                continue
+            orig_vi = _k_weighted_rms_db(ovm[ov0:ov1], ov_sr) - _k_weighted_rms_db(im[i0:i1], isr)
+            curr_vi = _k_weighted_rms_db(vm[s0:s1], sr) - _k_weighted_rms_db(im[i0:i1], isr)
+            delta = float(np.clip((orig_vi + brightness_offset_db) - curr_vi, -max_adj_db, max_adj_db))
+            gain_db_curve[s0:s1] = delta
+
+        # 1.2s 平滑过渡防止段落边界跳变
+        from scipy.ndimage import uniform_filter1d
+
+        smooth_db = uniform_filter1d(gain_db_curve, size=max(1, int(sr * 1.2)))
+        gain_lin = (10.0 ** (smooth_db / 20.0)).astype(np.float32)
+        out = (voc_y * gain_lin[:, None]).astype(np.float32)
+        sf.write(str(out_wav), out, sr, subtype="FLOAT")
+        print(
+            f"[*] [DSP: section_vi_matcher] sections={len(sections)} | "
+            f"offset={brightness_offset_db:+.1f}dB | max_adj=±{max_adj_db:.1f}dB"
+        )
+        return {**inputs, "vocal_wav": out_wav}
+
+
+@DSP_NODES.register("spectral_pocket_mix")
+class SpectralPocketMixNode(DspNodePlugin):
+    """16 频带 Bark/ERB 动态 EQ 挖槽混音（Trackspacer 逻辑：仅对伴奏 Mid 声道冲突频带做 <= 2.5dB 柔和让位）"""
+
+    description = "16 频带 M/S 动态 EQ 挖槽混音 (Trackspacer 逻辑，严格保留伴奏 Side 宽度与音色厚度)"
+
+    def process(self, ctx: JobContext, inputs: Dict[str, Any], params: Dict[str, Any]) -> Dict[str, Any]:
+        import librosa
+        import numpy as np
+        import soundfile as sf
+
+        vocal_wav = Path(inputs["vocal_wav"])
+        inst_wav = Path(inputs["inst_wav"])
+        harmony_wav: Optional[Path] = inputs.get("harmony_wav")
+        raw_mix_wav = ctx.job_dir / "mix_pre_master.wav"
+
+        v_gain = 10.0 ** (float(params.get("vocal_gain_db", 0.5)) / 20.0)
+        i_gain = 10.0 ** (float(params.get("inst_gain_db", -0.5)) / 20.0)
+        h_gain = 10.0 ** (float(params.get("harmony_gain_db", -8.0)) / 20.0)
+        max_duck_db = max(0.0, min(abs(float(params.get("max_duck_db", 2.5))), 4.0))
+        lo_hz = float(params.get("lo_hz", 300.0))
+        hi_hz = float(params.get("hi_hz", 5500.0))
+
+        vy, sr = sf.read(str(vocal_wav), dtype="float32")
+        iy, isr = sf.read(str(inst_wav), dtype="float32")
+        if vy.ndim == 1:
+            vy = np.stack([vy, vy], axis=1)
+        if iy.ndim == 1:
+            iy = np.stack([iy, iy], axis=1)
+        if isr != sr:
+            iy = np.stack(
+                [librosa.resample(iy[:, 0], orig_sr=isr, target_sr=sr), librosa.resample(iy[:, 1], orig_sr=isr, target_sr=sr)],
+                axis=1,
+            ).astype(np.float32)
+
+        n = max(len(vy), len(iy))
+        if len(vy) < n:
+            vy = np.vstack([vy, np.zeros((n - len(vy), 2), dtype=np.float32)])
+        if len(iy) < n:
+            iy = np.vstack([iy, np.zeros((n - len(iy), 2), dtype=np.float32)])
+
+        vy = vy * v_gain
+        iy = iy * i_gain
+
+        # M/S 分离伴奏，仅对 Mid 声道执行 16 频带动态挖槽，Side 声道保持完全无损
+        inst_mid = 0.5 * (iy[:, 0] + iy[:, 1])
+        inst_side = 0.5 * (iy[:, 0] - iy[:, 1])
+        voc_mono = 0.5 * (vy[:, 0] + vy[:, 1])
+
+        n_fft = 2048
+        hop = 512
+        S_voc = np.abs(librosa.stft(voc_mono, n_fft=n_fft, hop_length=hop))
+        Z_mid = librosa.stft(inst_mid, n_fft=n_fft, hop_length=hop)
+        freqs = librosa.fft_frequencies(sr=sr, n_fft=n_fft)
+
+        # 构建 16 个对数/Bark 近似临界频带 (300Hz - 5500Hz)
+        edges = np.geomspace(lo_hz, min(hi_hz, sr * 0.45), 17)
+        gain_mat = np.ones_like(S_voc, dtype=np.float32)
+        nf = S_voc.shape[1]
+        a_c = float(np.exp(-(hop / sr) / 0.015))
+        r_c = float(np.exp(-(hop / sr) / 0.120))
+
+        for b in range(16):
+            bm = (freqs >= edges[b]) & (freqs < edges[b + 1])
+            if not np.any(bm):
+                continue
+            v_e = np.sqrt(np.mean(S_voc[bm] ** 2, axis=0) + 1e-12)
+            m_e = np.sqrt(np.mean(np.abs(Z_mid[bm]) ** 2, axis=0) + 1e-12)
+            v_th = max(float(np.percentile(v_e, 85)) * 0.15, 1e-4)
+            # 仅当人声与伴奏在该频带同时活跃时计算温和让位比例
+            conflict = np.clip((v_e - v_th) / (v_e + m_e + 1e-6), 0.0, 1.0)
+            env = np.zeros(nf, dtype=np.float32)
+            cur = 0.0
+            for t_i in range(nf):
+                x = float(conflict[t_i])
+                c = a_c if x > cur else r_c
+                cur = c * cur + (1.0 - c) * x
+                env[t_i] = cur
+            band_gain = (10.0 ** (-max_duck_db * env / 20.0)).astype(np.float32)
+            gain_mat[bm, :] = band_gain[None, :]
+
+        mid_carved = librosa.istft(Z_mid * gain_mat, hop_length=hop, length=n).astype(np.float32)
+        inst_out = np.stack([mid_carved + inst_side, mid_carved - inst_side], axis=1)
+        mixed = vy + inst_out
+
+        if harmony_wav is not None and Path(harmony_wav).is_file() and Path(harmony_wav).stat().st_size > 10000:
+            hy, hsr = sf.read(str(harmony_wav), dtype="float32")
+            if hy.ndim == 1:
+                hy = np.stack([hy, hy], axis=1)
+            if hsr != sr:
+                hy = np.stack(
+                    [librosa.resample(hy[:, 0], orig_sr=hsr, target_sr=sr), librosa.resample(hy[:, 1], orig_sr=hsr, target_sr=sr)],
+                    axis=1,
+                ).astype(np.float32)
+            if len(hy) < n:
+                hy = np.vstack([hy, np.zeros((n - len(hy), 2), dtype=np.float32)])
+            mixed = mixed + hy[:n] * h_gain
+
+        sf.write(str(raw_mix_wav), mixed.astype(np.float32), sr, subtype="FLOAT")
+        print(
+            f"[*] [DSP: spectral_pocket_mix] 16-band M/S pocket ({lo_hz:.0f}-{hi_hz:.0f}Hz) | "
+            f"max_duck=-{max_duck_db:.1f}dB"
+        )
+        return {**inputs, "pre_master_wav": raw_mix_wav}
