@@ -213,12 +213,16 @@ class AcousticProfilerAnalyzer(AnalyzerPlugin):
         target_p50 = float(vocal_range.get("target_p50_hz", svc_meta.get("target_p50_hz", 415.0)))
         target_p90 = float(vocal_range.get("target_p90_hz", svc_meta.get("target_p90_hz", 587.3)))
         comfort_min = float(vocal_range.get("comfortable_min_hz", 240.0))
+        ceiling_hz = float(vocal_range.get("ceiling_hz", round(target_p90 * 1.26, 1)))
 
         if int(voiced.sum()) >= 20:
+            import math
+
             vf0 = f0[voiced]
             p10 = float(np.percentile(vf0, 10))
             p50 = float(np.percentile(vf0, 50))
             p90 = float(np.percentile(vf0, 90))
+            p95 = float(np.percentile(vf0, 95))
             shift_p50 = 12.0 * float(np.log2(target_p50 / p50))
             shift_p90 = 12.0 * float(np.log2(target_p90 / p90))
             rec_vocal_pitch = int(round(min(shift_p50, shift_p90)))
@@ -228,23 +232,54 @@ class AcousticProfilerAnalyzer(AnalyzerPlugin):
             proj_p50 = p50 * (2.0 ** (rec_vocal_pitch / 12.0))
             proj_p90 = p90 * (2.0 ** (rec_vocal_pitch / 12.0))
             low_register_pct = float(np.mean((vf0 * (2.0 ** (rec_vocal_pitch / 12.0))) < comfort_min) * 100.0)
+
+            # 计算不突破角色天花板的安全升调上限（用抗 YIN 八度毛刺的 P90 对齐 ceiling_hz * 0.92，留 ~1.4 半音高音余量）
+            cap_by_p90 = 12.0 * math.log2((ceiling_hz * 0.92) / max(p90, 1.0))
+            max_safe_pitch = max(rec_vocal_pitch, int(math.floor(cap_by_p90)))
+
+            # 若默认推荐下低音掉出舒适区 >15% 且高音仍有余量，计算低音减压推荐 Key
+            relief_pitch = rec_vocal_pitch
+            if low_register_pct > 15.0 and max_safe_pitch > rec_vocal_pitch:
+                relief_pitch = max_safe_pitch
+                for cand in range(rec_vocal_pitch + 1, max_safe_pitch + 1):
+                    cand_low_pct = float(np.mean((vf0 * (2.0 ** (cand / 12.0))) < comfort_min) * 100.0)
+                    if cand_low_pct <= 15.0:
+                        relief_pitch = cand
+                        break
+            relief_oct = int(round(relief_pitch / 12.0))
+            relief_inst_pitch = relief_pitch - 12 * relief_oct
+            relief_p10 = p10 * (2.0 ** (relief_pitch / 12.0))
+            relief_p90 = p90 * (2.0 ** (relief_pitch / 12.0))
+            relief_low_pct = float(np.mean((vf0 * (2.0 ** (relief_pitch / 12.0))) < comfort_min) * 100.0)
+            wide_range_pinched = bool(relief_low_pct > 15.0)
         else:
-            p10 = p50 = p90 = proj_p10 = proj_p50 = proj_p90 = 0.0
-            rec_vocal_pitch = rec_inst_pitch = 0
-            low_register_pct = 0.0
+            p10 = p50 = p90 = p95 = proj_p10 = proj_p50 = proj_p90 = 0.0
+            rec_vocal_pitch = rec_inst_pitch = max_safe_pitch = relief_pitch = relief_inst_pitch = 0
+            low_register_pct = relief_p10 = relief_p90 = relief_low_pct = 0.0
+            wide_range_pinched = False
 
         pitch_profile = {
             "src_p10_hz": round(p10, 1),
             "src_p50_hz": round(p50, 1),
             "src_p90_hz": round(p90, 1),
+            "src_p95_hz": round(p95, 1),
             "target_p50_hz": target_p50,
             "target_p90_hz": target_p90,
+            "comfortable_min_hz": comfort_min,
+            "ceiling_hz": ceiling_hz,
             "recommended_vocal_pitch": rec_vocal_pitch,
             "recommended_inst_pitch": rec_inst_pitch,
             "projected_p10_hz": round(proj_p10, 1),
             "projected_p50_hz": round(proj_p50, 1),
             "projected_p90_hz": round(proj_p90, 1),
             "below_comfort_min_pct": round(low_register_pct, 1),
+            "max_safe_vocal_pitch": max_safe_pitch,
+            "low_register_relief_pitch": relief_pitch,
+            "low_register_relief_inst_pitch": relief_inst_pitch,
+            "relief_projected_p10_hz": round(relief_p10, 1),
+            "relief_projected_p90_hz": round(relief_p90, 1),
+            "relief_below_comfort_min_pct": round(relief_low_pct, 1),
+            "wide_range_pinched": wide_range_pinched,
         }
 
         # 2. 段落结构与稀疏/满编对比

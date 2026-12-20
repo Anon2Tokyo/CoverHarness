@@ -96,3 +96,35 @@ def test_dsp_nodes_and_vocal_auditors_cpu_smoke(tmp_path: Path):
         ctx, {"source_wav": src_wav, "converted_wav": out_wav}
     )
     assert "metrics" in rough and "roughness_flatness_ratio" in rough["metrics"]
+
+
+def test_acoustic_profiler_wide_range_pitch_headroom(tmp_path: Path):
+    sr = 44100
+    t_low = np.linspace(0, 1.0, sr, endpoint=False, dtype=np.float32)
+    t_mid = np.linspace(0, 1.0, sr, endpoint=False, dtype=np.float32)
+    t_hi = np.linspace(0, 1.0, sr, endpoint=False, dtype=np.float32)
+    # Wide-range synthetic vocal: 185 Hz low verse, 370 Hz mid, 554 Hz chorus
+    y = np.concatenate([
+        0.25 * np.sin(2 * np.pi * 185.0 * t_low),
+        0.25 * np.sin(2 * np.pi * 370.0 * t_mid),
+        0.25 * np.sin(2 * np.pi * 554.0 * t_hi),
+    ]).astype(np.float32)
+    clean_wav = tmp_path / "clean_vocals.wav"
+    sf.write(str(clean_wav), y, sr)
+
+    ctx = JobContext(job_dir=tmp_path, ffmpeg_bin="ffmpeg", ffprobe_bin="ffprobe")
+    char_profile = {
+        "vocal_range": {
+            "comfortable_min_hz": 250.0,
+            "target_p50_hz": 430.0,
+            "target_p90_hz": 622.0,
+            "ceiling_hz": 784.0,
+        }
+    }
+    report = ANALYZERS.create("acoustic_profiler").analyze(ctx, character_profile=char_profile)
+    pp = report["pitch_profile"]
+    assert pp["recommended_vocal_pitch"] == 2
+    assert pp["max_safe_vocal_pitch"] >= 4
+    assert pp["low_register_relief_pitch"] > pp["recommended_vocal_pitch"]
+    assert pp["relief_projected_p90_hz"] <= 784.0
+    assert pp["wide_range_pinched"] is True

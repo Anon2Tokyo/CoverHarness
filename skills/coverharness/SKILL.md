@@ -19,14 +19,15 @@ Act as the studio producer and parameter orchestrator for **CoverHarness** (`cov
 
 ### 2. Author Song-Adaptive `<JOB_DIR>/recipe.json`
 
-- **Pitch & Key**:
-  - Start from `pitch_profile.recommended_vocal_pitch` and `recommended_inst_pitch` so `projected_p90_hz` stays within the vocalist's ceiling.
-  - If `below_comfort_min_pct > 20%`, the low verse sits near the vocalist's thin lower register—compensate with subtle `formant_shifting` in sparse verses and low-mid warmth (`warm_db`).
-- **Engine Selection & Section Overrides (`convert`)**:
+- **Pitch & Key (3-Tier Wide-Range Decision Priority)**:
+  - **Tier 1 (Physical range first)**: Start from `pitch_profile.recommended_vocal_pitch`. If `below_comfort_min_pct > 15%` and `max_safe_vocal_pitch > recommended_vocal_pitch`, **prefer raising global `pitch` + `inst_pitch` natively to `low_register_relief_pitch`** (`low_register_relief_inst_pitch`), keeping highs safely within `ceiling_hz`. Physical pitch alignment beats inference-parameter tweaking.
+  - **Tier 2 (Pinched wide-range fallback)**: Only when `wide_range_pinched: true` (highs are already pinned at `max_safe_vocal_pitch` while lows still exceed `15%` below `comfortable_min_hz`), apply `section_overrides.sparse` with `f0_method: "crepe"`, low `index_rate` (`0.15–0.25`), and `protect: 0.50` to smooth low-register jitter without touching the chorus.
+  - **Tier 3 (Beyond RVC physical limit)**: If low verses remain raspy even after Tier 1 + Tier 2, switch sparse verses to `seed_vc` via `hybrid_router` (requires a clean 5–10s `soft` reference clip) or use a cleaner/brighter cover vocal stem as input.
+- **Engine Selection & Section Overrides (`convert`)** *(see `references/applio-rvc-params.md` and `references/seed-vc-params.md`)*:
   - Keep `pre_gate_enabled: false` (default) so breath tails and soft consonant attacks are never chopped before voice conversion.
   - Use `rvc_v2` for clean pitch tracking, crisp articulation, and zero diffusion trailing noise on exposed sparse ballads. `rvc_v2` supports fast local-sliced `section_overrides` (±1.5s pad) and formant shifting (`formant_shifting`, `formant_qfrency`, `formant_timbre`):
-    - **Hard rule — never post-pitch-shift converted vocals**: Do NOT shift RVC output vocals in post (neither RubberBand/pedalboard nor STFT formant-preserving shifters); post-shifting degrades HiFi-GAN glottal/harmonic texture and breaks speaker identity. If low verses sit below `comfortable_min_hz` (`below_comfort_min_pct > 20%`), raise global `pitch` + `inst_pitch` natively (within `ceiling_hz`) instead.
-    - **Applio `protect` semantics**: `0.5` disables unvoiced protection (100% RVC conversion on breaths/consonants); lower values preserve *more* of the original singer's breathy/unvoiced texture. Use `0.5` when stripping strong original breathiness or chest rasp, and default to `f0_method: "rmvpe"` (avoid `fcpe` when `torchfcpe` MelModule clipping occurs).
+    - **Hard rule — never post-pitch-shift converted vocals**: Do NOT shift RVC output vocals in post (neither RubberBand/pedalboard nor STFT formant-preserving shifters); post-shifting degrades HiFi-GAN glottal/harmonic texture and breaks speaker identity.
+    - **Applio `protect` semantics**: `0.5` disables unvoiced protection (100% RVC conversion on breaths/consonants); lower values preserve *more* of the original singer's breathy/unvoiced texture. Use `0.5` when stripping strong original breathiness or chest rasp, and default to `f0_method: "rmvpe"` for dense/chorus sections (`crepe` for pinched sparse lows; avoid `fcpe` when `torchfcpe` MelModule clipping occurs).
   - Use `seed_vc` when strong breath/high-belt expression is prioritized; map `section_overrides.sparse` to `ref_key: "soft"` with lower `cfg_rate` (0.50–0.58) and `dense` to `ref_key: "belt"`.
   - Use `hybrid_router` (`params.default_engine` + `params.section_engines`, e.g. `sparse -> rvc_v2`, `dense -> seed_vc`) to combine clean quiet intros with expressive choruses on the same track.
   - Set `convert_harmony: true` + `mix.use_pure_instrumental: true` when `harmony_profile.present` is true.
