@@ -92,7 +92,15 @@ def cmd_prep(args: argparse.Namespace) -> None:
     acquire_source_audio(source=source, ctx=ctx, preview=args.preview)
     sep = SEPARATORS.create(args.separator)
     sep.separate(ctx, {"dereverb_blend": args.dereverb_blend})
+    sep_rep = AUDITORS.create("separation_auditor").audit(ctx, {})
+    sep_audit_path = ctx.job_dir / "separation_audit.json"
+    sep_audit_path.write_text(json.dumps(sep_rep, ensure_ascii=False, indent=2), encoding="utf-8")
+    ctx.metadata["separation_audit"] = sep_rep
     _save_job_meta(ctx)
+    status_str = "PASS ✓" if sep_rep.get("passed", True) else f"WARNING ({len(sep_rep.get('warnings', []))} 条)"
+    print(f"[*] 分轨质检 ({status_str}) -> {sep_audit_path.name}")
+    for w in sep_rep.get("warnings", []):
+        print(f"    [!] {w}")
     print(f"\n[✓] Stage 1 (prep) 完成 | job_dir = {ctx.job_dir}")
 
 
@@ -415,13 +423,18 @@ def cmd_mix(args: argparse.Namespace) -> None:
     # 2.5 可选 K-Weighted 分段落 V/I 感知响度对齐
     balance_cfg = mix_cfg["balance"]
     if balance_cfg.get("vi_match_enabled", False):
+        vi_params: Dict[str, Any] = {
+            "brightness_offset_db": float(balance_cfg.get("vi_brightness_offset_db", 0.0)),
+            "max_adj_db": float(balance_cfg.get("vi_max_adj_db", 3.5)),
+        }
+        if "vi_match_wet_reference" in balance_cfg:
+            vi_params["match_wet_reference"] = bool(balance_cfg["vi_match_wet_reference"])
+        if "vi_max_window_sec" in balance_cfg:
+            vi_params["max_window_sec"] = float(balance_cfg["vi_max_window_sec"])
         state = DSP_NODES.create("section_vi_matcher").process(
             ctx,
             {**state, "_step_idx": 90},
-            {
-                "brightness_offset_db": float(balance_cfg.get("vi_brightness_offset_db", 0.0)),
-                "max_adj_db": float(balance_cfg.get("vi_max_adj_db", 3.5)),
-            },
+            vi_params,
         )
 
     # 3. 混音节点（支持 multiband_ms 16 频带动态挖槽 或 sidechain_mix 三频 M/S 侧链）
@@ -481,6 +494,100 @@ def cmd_mix(args: argparse.Namespace) -> None:
     print(json.dumps(summary, ensure_ascii=False, indent=2))
 
 
+def cmd_audit(args: argparse.Namespace) -> None:
+    """Stage 4 独立质检子命令：支持按需重跑 prep（分轨）、convert（干声）、mix（成品）或 all 验收。"""
+    recipe: Optional[Dict[str, Any]] = load_recipe(Path(args.recipe)) if args.recipe else None
+    char_name = args.character or (recipe.get("character") if recipe else None)
+    ctx = _make_ctx(Path(args.job_dir), character=char_name)
+    char_profile = None
+    if ctx.character:
+        try:
+            char_profile = load_character_profile(ctx.character)
+        except FileNotFoundError:
+            char_profile = None
+
+    stage = str(args.stage).lower()
+    results: Dict[str, Any] = {}
+
+    if stage in ("prep", "all"):
+        sep_rep = AUDITORS.create("separation_auditor").audit(ctx, {})
+        (ctx.job_dir / "separation_audit.json").write_text(
+            json.dumps(sep_rep, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+        results["prep"] = sep_rep
+
+    if stage in ("convert", "all"):
+        conv_wav = ctx.job_dir / "converted_vocals.wav"
+        src_wav = ctx.job_dir / "clean_vocals_for_vc.wav"
+        if not src_wav.is_file():
+            src_wav = ctx.clean_vocals_wav
+        if not conv_wav.is_file():
+            raise FileNotFoundError(f"未找到转换干声: {conv_wav}")
+        vocal_auditors = (
+            recipe.get("audit", {}).get("vocal_auditors")
+            if recipe
+            else ["vocal_artifact_auditor", "vocal_roughness_auditor", "pitch_f0_auditor", "speaker_similarity_auditor"]
+        )
+        pitch = int(recipe.get("convert", {}).get("pitch", 0)) if recipe else 0
+        results["convert"] = _run_vocal_audits(
+            ctx,
+            conv_wav,
+            src_wav,
+            list(vocal_auditors),
+            character_profile=char_profile,
+            pitch=pitch,
+        )
+
+    if stage in ("mix", "all"):
+        mix_path: Optional[Path] = Path(args.mix_path).expanduser().resolve() if args.mix_path else None
+        if mix_path is None and ctx.mix_audit_path.is_file():
+            prev = json.loads(ctx.mix_audit_path.read_text(encoding="utf-8"))
+            if prev.get("output_mp3") and Path(prev["output_mp3"]).is_file():
+                mix_path = Path(prev["output_mp3"])
+        if mix_path is None or not mix_path.is_file():
+            raise FileNotFoundError("未找到待验收成品音频，请通过 --mix-path 指定输出 MP3/FLAC 路径")
+
+        mix_auditors = (
+            recipe.get("audit", {}).get("mix_auditors", ["mix_reference_auditor"])
+            if recipe
+            else ["mix_reference_auditor"]
+        )
+        master_cfg = (recipe.get("mix", {}).get("master") or {}) if recipe else {}
+        balance_cfg = (recipe.get("mix", {}).get("balance") or {}) if recipe else {}
+        reports: Dict[str, Any] = {}
+        all_passed = True
+        all_warnings: List[str] = []
+        for name in mix_auditors:
+            rep = AUDITORS.create(name).audit(
+                ctx,
+                {
+                    "mix_path": mix_path,
+                    "eval_wav": mix_path if mix_path.suffix.lower() in (".wav", ".flac") else None,
+                    "vocal_gain_db": float(balance_cfg.get("vocal_gain_db", 0.0)),
+                    "inst_gain_db": float(balance_cfg.get("inst_gain_db", 0.0)),
+                },
+                params={
+                    "target_lufs": master_cfg.get("target_lufs", -14.0),
+                    "target_tp": master_cfg.get("target_tp", -1.0),
+                },
+            )
+            reports[name] = rep
+            if not rep.get("passed", True):
+                all_passed = False
+            all_warnings.extend(rep.get("warnings", []))
+        mix_summary = {
+            "passed": all_passed,
+            "output_mp3": str(mix_path),
+            "warnings": all_warnings,
+            "reports": reports,
+        }
+        ctx.mix_audit_path.write_text(json.dumps(mix_summary, ensure_ascii=False, indent=2), encoding="utf-8")
+        results["mix"] = mix_summary
+
+    log_banner(f"Stage 4 独立验收完成 (stage={stage})")
+    print(json.dumps(results, ensure_ascii=False, indent=2))
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="coverharness",
@@ -522,6 +629,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_mix.add_argument("--recipe", required=True, help="recipe.json 路径")
     p_mix.add_argument("--output", default=None, help="自定义输出 MP3 路径")
     p_mix.set_defaults(func=cmd_mix)
+
+    p_aud = sub.add_parser("audit", help="Stage 4: 独立运行分轨/干声/成品验收门禁")
+    p_aud.add_argument("--job-dir", required=True, help="工作目录")
+    p_aud.add_argument("--stage", default="all", choices=["prep", "convert", "mix", "all"], help="要执行的质检阶段")
+    p_aud.add_argument("--recipe", default=None, help="可选 recipe.json 路径（用于读取 auditor 列表与目标参数）")
+    p_aud.add_argument("--character", default=None, help="可选角色名（无 recipe 时用于相似度/粗糙度角色护栏）")
+    p_aud.add_argument("--mix-path", default=None, help="成品 MP3/FLAC 路径（stage=mix/all 时可选指定）")
+    p_aud.set_defaults(func=cmd_audit)
 
     return parser
 

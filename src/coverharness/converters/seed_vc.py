@@ -16,6 +16,7 @@ from ..character import resolve_seedvc_finetune, resolve_seedvc_ref
 from ..env import SEED_VC_DIR, log_banner
 from ..interfaces import ConverterPlugin, JobContext
 from ..registry import CONVERTERS
+from .stitch import blend_section_tracks, pad_and_merge_ranges
 
 
 def _prepare_ref_audio(ref_path: Path, work_dir: Path, max_ref_sec: float = 10.0) -> Path:
@@ -364,32 +365,53 @@ class SeedVcConverter(ConverterPlugin):
         pitch = int(convert_cfg["pitch"])
         base_params = dict(convert_cfg["params"])
         overrides = convert_cfg.get("section_overrides") or {}
+        scoped_ranges = convert_cfg.get("_allowed_ranges")
         work_root = ctx.job_dir / f"seedvc_work_{output_wav.stem}"
         work_root.mkdir(parents=True, exist_ok=True)
 
         if not overrides or not sections:
-            res = _run_seedvc_batch(source_wav, output_wav, work_root, character_profile, pitch, base_params)
+            res = _run_seedvc_batch(
+                source_wav,
+                output_wav,
+                work_root,
+                character_profile,
+                pitch,
+                base_params,
+                allowed_ranges=scoped_ranges,
+            )
             if res is None:
-                shutil.copy2(source_wav, output_wav)
+                if scoped_ranges:
+                    src_info = sf.info(str(source_wav))
+                    sf.write(
+                        str(output_wav),
+                        np.zeros(src_info.frames, dtype=np.float32),
+                        src_info.samplerate,
+                        subtype="FLOAT",
+                    )
+                else:
+                    shutil.copy2(source_wav, output_wav)
             print(f"[✓] seed_vc 完成 -> {output_wav.name} | 耗时: {time.perf_counter() - t0:.2f}s")
             return output_wav
 
-        # 按 section type 分组打包推理（每类段落仅加载 1 次模型），再用余弦交叉淡化拼回完整轨道
+        # 按 section type 分组打包推理（每类段落仅加载 1 次模型），再用重叠余弦交叉淡化拼回完整轨道
         grouped_ranges: Dict[str, List[Tuple[float, float]]] = {}
         for sec in sections:
             st = str(sec.get("type", "dense"))
             grouped_ranges.setdefault(st, []).append((float(sec["start_sec"]), float(sec["end_sec"])))
 
         src_info = sf.info(str(source_wav))
-        canvas: Optional[Any] = None
+        src_dur = src_info.frames / float(src_info.samplerate) if src_info.samplerate > 0 else None
         out_sr = src_info.samplerate
         cf_sec = 0.08
+        pad_for_cf = max(cf_sec, 0.25)
+        tracks_by_type: Dict[str, Any] = {}
 
         for sec_type, ranges in grouped_ranges.items():
             ov = overrides.get(sec_type, {})
             merged = {**base_params, **(ov if isinstance(ov, dict) else {})}
             sec_pitch = int(merged.pop("pitch", pitch))
             sec_wav = work_root / f"group_{sec_type}.wav"
+            padded_ranges = pad_and_merge_ranges(ranges, pad_sec=pad_for_cf, max_sec=src_dur)
             print(f"[*] [Seed-VC 分段组: {sec_type}] 共 {len(ranges)} 段")
             res = _run_seedvc_batch(
                 source_wav,
@@ -398,36 +420,19 @@ class SeedVcConverter(ConverterPlugin):
                 character_profile,
                 sec_pitch,
                 merged,
-                allowed_ranges=ranges,
+                allowed_ranges=padded_ranges,
             )
             if res is None:
                 continue
             y, sr = sf.read(str(res), dtype="float32")
             ym = y.mean(axis=1) if y.ndim > 1 else y
-            if canvas is None:
-                out_sr = sr
-                canvas = np.zeros(len(ym), dtype=np.float32)
-            elif len(ym) > len(canvas):
-                canvas = np.pad(canvas, (0, len(ym) - len(canvas)))
-            cf = max(1, int(round(cf_sec * out_sr)))
-            for s_sec, e_sec in ranges:
-                s0 = max(0, int(round(s_sec * out_sr)))
-                s1 = min(len(ym), int(round(e_sec * out_sr)))
-                if s1 <= s0:
-                    continue
-                seg = ym[s0:s1].copy()
-                f_len = min(cf, len(seg) // 4)
-                if f_len > 1:
-                    ramp = 0.5 * (1.0 - np.cos(np.linspace(0, np.pi, f_len, dtype=np.float32)))
-                    if s0 > 0:
-                        seg[:f_len] *= ramp
-                    if s1 < len(ym):
-                        seg[-f_len:] *= ramp[::-1]
-                canvas[s0:s1] += seg
+            out_sr = sr
+            tracks_by_type[sec_type] = ym
 
-        if canvas is None:
+        if not tracks_by_type:
             shutil.copy2(source_wav, output_wav)
         else:
+            canvas = blend_section_tracks(tracks_by_type, sections, out_sr, crossfade_sec=cf_sec)
             sf.write(str(output_wav), canvas.astype(np.float32), out_sr, subtype="FLOAT")
 
         print(f"[✓] seed_vc 分段转换完成 -> {output_wav.name} | 耗时: {time.perf_counter() - t0:.2f}s")

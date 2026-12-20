@@ -25,18 +25,37 @@ def inspect_audio_source_quality(wav_path: Path) -> Dict[str, Any]:
 
     clipped_pct = round(float(np.mean(np.abs(y) >= 0.998) * 100.0), 4)
     ym = _to_mono(y)
-    seg = ym[: min(len(ym), sr * 30)]
     n_fft = 4096
     hop = 1024
-    if len(seg) < n_fft:
-        return {"measured": True, "clipped_pct": clipped_pct, "effective_cutoff_hz": round(sr * 0.45, 0)}
+    if len(ym) < n_fft:
+        return {"measured": True, "sample_rate": sr, "clipped_pct": clipped_pct, "effective_cutoff_hz": round(sr * 0.45, 0), "is_low_bitrate_suspect": False}
 
-    n_frames = (len(seg) - n_fft) // hop
-    frames = np.lib.stride_tricks.as_strided(
-        seg, shape=(n_frames, n_fft), strides=(seg.strides[0] * hop, seg.strides[0])
-    )
+    # 全曲分层抽样（<=60s 全量扫描；>60s 均匀取 6 段 10s 活跃窗），消除仅扫前 30s 静音/前奏盲区
+    if len(ym) <= sr * 60:
+        slices = [ym]
+    else:
+        win_len = sr * 10
+        starts = np.linspace(0, len(ym) - win_len, 6, dtype=int)
+        slices = [ym[s : s + win_len] for s in starts]
+        active_slices = [sl for sl in slices if float(np.sqrt(np.mean(sl ** 2))) >= 0.005]
+        if active_slices:
+            slices = active_slices
+
     win = np.hanning(n_fft).astype(np.float32)
-    psd = np.mean(np.abs(np.fft.rfft(frames * win[None, :], axis=1)) ** 2, axis=0)
+    psd_sum = np.zeros(n_fft // 2 + 1, dtype=np.float64)
+    total_frames = 0
+    for seg in slices:
+        if len(seg) < n_fft:
+            continue
+        n_frames = (len(seg) - n_fft) // hop + 1
+        if n_frames <= 0:
+            continue
+        frames = np.lib.stride_tricks.as_strided(
+            seg, shape=(n_frames, n_fft), strides=(seg.strides[0] * hop, seg.strides[0])
+        )
+        psd_sum += np.sum(np.abs(np.fft.rfft(frames * win[None, :], axis=1)) ** 2, axis=0)
+        total_frames += n_frames
+    psd = psd_sum / max(total_frames, 1)
     freqs = np.fft.rfftfreq(n_fft, d=1.0 / sr)
 
     ref_mask = (freqs >= 1000.0) & (freqs <= 4000.0)

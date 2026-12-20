@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from ..analyzers.acoustic_profiler import _to_mono
+from ..character import normalize_character_profile
 from ..interfaces import AuditorPlugin, JobContext
 from ..registry import AUDITORS
 
@@ -35,7 +36,7 @@ class VocalRoughnessAuditor(AuditorPlugin):
         bad_span_ratio_th = float(cfg.get("bad_span_ratio_threshold", 2.8))
 
         # 角色特质护栏：摇滚/怒音/撕裂感角色天生谐波粗糙度偏高，放宽阈值防止误杀角色灵魂
-        char_profile = targets.get("character_profile") or {}
+        char_profile = normalize_character_profile(targets.get("character_profile") or {})
         traits_str = str(char_profile.get("acoustic_traits", "")).lower()
         is_gritty_char = any(k in traits_str for k in ("grit", "raspy", "growl", "rock", "怒音", "撕裂", "颗粒", "摇滚"))
         if is_gritty_char:

@@ -7,6 +7,7 @@ coverharness/analyzers/acoustic_profiler.py - 歌曲全维度声学体检插件 
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from ..character import normalize_character_profile
 from ..interfaces import AnalyzerPlugin, JobContext
 from ..registry import ANALYZERS
 
@@ -116,7 +117,7 @@ def _segment_song_structure(voc_m, inst_m, sr: int) -> Dict[str, Any]:
         if labels[i - 1] == labels[i + 1] and labels[i] != labels[i - 1]:
             smoothed[i] = labels[i - 1]
 
-    # 合并连续同标签区间，并合并过短 (<8s) 碎片段
+    # 合并连续同标签区间，并真正合并过短 (< min_section_sec) 的碎片段防止段落高频抖动
     raw_sections: List[Dict[str, Any]] = []
     for f, lbl in zip(frames, smoothed):
         if raw_sections and raw_sections[-1]["type"] == lbl:
@@ -133,6 +134,56 @@ def _segment_song_structure(voc_m, inst_m, sr: int) -> Dict[str, Any]:
                     "_i": [f["i_rms"]],
                 }
             )
+
+    def _merge_adjacent_same_type(secs: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        merged_list: List[Dict[str, Any]] = []
+        for s in secs:
+            if merged_list and merged_list[-1]["type"] == s["type"]:
+                merged_list[-1]["end_sec"] = s["end_sec"]
+                merged_list[-1]["_v"].extend(s["_v"])
+                merged_list[-1]["_i"].extend(s["_i"])
+            else:
+                merged_list.append(s)
+        return merged_list
+
+    min_section_sec = min(8.0, duration * 0.25)
+    while len(raw_sections) >= 2:
+        short_idx = None
+        short_dur = float("inf")
+        for idx, sec in enumerate(raw_sections):
+            d = float(sec["end_sec"]) - float(sec["start_sec"])
+            if d < min_section_sec and d < short_dur:
+                short_dur = d
+                short_idx = idx
+        if short_idx is None:
+            break
+
+        cur = raw_sections[short_idx]
+        cur_i = float(np.mean(cur["_i"])) if cur["_i"] else 0.0
+        if short_idx == 0:
+            target_idx = 1
+        elif short_idx == len(raw_sections) - 1:
+            target_idx = short_idx - 1
+        else:
+            left = raw_sections[short_idx - 1]
+            right = raw_sections[short_idx + 1]
+            if left["type"] == right["type"]:
+                target_idx = short_idx - 1
+            else:
+                left_i = float(np.mean(left["_i"])) if left["_i"] else 0.0
+                right_i = float(np.mean(right["_i"])) if right["_i"] else 0.0
+                target_idx = (short_idx - 1) if abs(cur_i - left_i) <= abs(cur_i - right_i) else (short_idx + 1)
+
+        if target_idx < short_idx:
+            raw_sections[target_idx]["end_sec"] = cur["end_sec"]
+            raw_sections[target_idx]["_v"].extend(cur["_v"])
+            raw_sections[target_idx]["_i"].extend(cur["_i"])
+        else:
+            raw_sections[target_idx]["start_sec"] = cur["start_sec"]
+            raw_sections[target_idx]["_v"] = cur["_v"] + raw_sections[target_idx]["_v"]
+            raw_sections[target_idx]["_i"] = cur["_i"] + raw_sections[target_idx]["_i"]
+        raw_sections.pop(short_idx)
+        raw_sections = _merge_adjacent_same_type(raw_sections)
 
     sections: List[Dict[str, Any]] = []
     for sec in raw_sections:
@@ -193,6 +244,8 @@ class AcousticProfilerAnalyzer(AnalyzerPlugin):
 
         clean_path = ctx.clean_vocals_wav
         inst_path = ctx.instrumental_base_wav if ctx.instrumental_base_wav.is_file() else ctx.instrumental_wav
+        if character_profile:
+            character_profile = normalize_character_profile(character_profile)
         if not clean_path.is_file():
             raise FileNotFoundError(f"缺少 clean_vocals.wav，请先运行 prep 阶段: {clean_path}")
 

@@ -575,4 +575,131 @@ def test_v23_reverb_passband_norm_linear_master_and_mix_audit(tmp_path: Path):
     assert any("混响" in w for w in rep_wet["warnings"])
 
 
+def test_m0_overlapping_section_crossfade_no_boundary_dip():
+    from coverharness.converters.stitch import blend_section_tracks, pad_and_merge_ranges
+
+    sr = 44100
+    dur = 6.0
+    n = int(sr * dur)
+    t = np.linspace(0.0, dur, n, endpoint=False, dtype=np.float32)
+    wave = 0.5 * np.sin(2.0 * np.pi * 440.0 * t).astype(np.float32)
+    tracks = {"sparse": wave.copy(), "dense": wave.copy()}
+    sections = [
+        {"type": "sparse", "start_sec": 0.0, "end_sec": 2.0},
+        {"type": "dense", "start_sec": 2.0, "end_sec": 4.0},
+        {"type": "sparse", "start_sec": 4.0, "end_sec": 6.0},
+    ]
+    stitched = blend_section_tracks(tracks, sections, sr, crossfade_sec=0.12)
+    assert stitched.shape == wave.shape
+    max_err = float(np.max(np.abs(stitched - wave)))
+    assert max_err < 1e-5, f"重叠余弦交叉淡化在段落交界处应保持严格单位增益无凹坑，实测最大误差={max_err}"
+
+    merged = pad_and_merge_ranges([(2.0, 4.0), (4.2, 6.0)], pad_sec=0.25, max_sec=6.1)
+    assert len(merged) == 1 and abs(merged[0][0] - 1.75) < 1e-4 and abs(merged[0][1] - 6.1) < 1e-4
+
+
+def test_m0_character_schema_normalization_and_example(tmp_path: Path):
+    from coverharness.character import normalize_character_profile
+
+    ex = json.loads((REPO_ROOT / "examples" / "character_metadata.example.json").read_text(encoding="utf-8"))
+    assert "vocal_range" in ex and "acoustic_traits" in ex
+    assert ex["vocal_range"]["comfortable_min_hz"] > 0
+
+    legacy = {
+        "character": "legacy_rocker",
+        "pitch_range_hz": {
+            "comfort_min": 210,
+            "comfort_max": 660,
+            "sweet_spot_min": 260,
+            "sweet_spot_max": 560,
+            "ceiling_hz": 740,
+        },
+        "timbre_traits": ["rock_grit", "powerful_belt"],
+    }
+    norm = normalize_character_profile(legacy)
+    assert norm["vocal_range"]["comfortable_min_hz"] == 210.0
+    assert norm["vocal_range"]["target_p90_hz"] == 560.0
+    assert norm["vocal_range"]["ceiling_hz"] == 740.0
+    assert 370.0 <= norm["vocal_range"]["target_p50_hz"] <= 390.0
+    assert "rock_grit" in norm["acoustic_traits"]
+
+    src_wav = _write_test_tone(tmp_path / "clean_vocals.wav", freq=440.0)
+    ctx = JobContext(job_dir=tmp_path, ffmpeg_bin="ffmpeg", ffprobe_bin="ffprobe")
+    rough = AUDITORS.create("vocal_roughness_auditor").audit(
+        ctx, {"source_wav": src_wav, "converted_wav": src_wav, "character_profile": legacy}
+    )
+    assert rough["metrics"]["gritty_character_guard"] is True
+
+
+def test_m0_short_fragment_merge_and_full_track_scanning(tmp_path: Path):
+    from coverharness.analyzers.acoustic_profiler import _segment_song_structure
+    from coverharness.auditors.separation_auditor import inspect_audio_source_quality
+
+    sr = 22050
+    dur = 40.0
+    n = int(sr * dur)
+    t = np.linspace(0.0, dur, n, endpoint=False, dtype=np.float32)
+    voc = 0.15 * np.sin(2.0 * np.pi * 330.0 * t).astype(np.float32)
+    # 0-18s sparse (0.04), 18-22s short dense blip (0.30, 仅 4s < 8s), 22-30s sparse (0.04), 30-40s dense (0.30)
+    inst_env = np.full(n, 0.04, dtype=np.float32)
+    inst_env[int(18 * sr) : int(22 * sr)] = 0.30
+    inst_env[int(30 * sr) :] = 0.30
+    inst = inst_env * np.sin(2.0 * np.pi * 220.0 * t).astype(np.float32)
+    struct = _segment_song_structure(voc, inst, sr)
+    for sec in struct["sections"]:
+        assert sec["duration_sec"] >= 8.0, f"应吸收 <8s 碎片段，但仍存在短段: {sec}"
+
+    # 齿音只出现在 36s~39s（超过旧版 30s 截断盲区），验证全曲活跃帧扫频能准确抓住 7800Hz 主峰
+    sr_hi = 44100
+    dur_hi = 42.0
+    n_hi = int(sr_hi * dur_hi)
+    t_hi = np.linspace(0.0, dur_hi, n_hi, endpoint=False, dtype=np.float32)
+    base_v = 0.18 * np.sin(2.0 * np.pi * 440.0 * t_hi).astype(np.float32)
+    sib_v = base_v.copy()
+    s0, s1 = int(36 * sr_hi), int(39 * sr_hi)
+    sib_v[s0:s1] += 0.12 * np.sin(2.0 * np.pi * 7800.0 * t_hi[s0:s1]).astype(np.float32)
+    src_p = tmp_path / "src_42s.wav"
+    conv_p = tmp_path / "conv_42s.wav"
+    sf.write(str(src_p), base_v, sr_hi, subtype="FLOAT")
+    sf.write(str(conv_p), sib_v, sr_hi, subtype="FLOAT")
+    ctx = JobContext(job_dir=tmp_path, ffmpeg_bin="ffmpeg", ffprobe_bin="ffprobe")
+    art = AUDITORS.create("vocal_artifact_auditor").audit(ctx, {"source_wav": src_p, "converted_wav": conv_p})
+    peak_hz = art["metrics"]["sibilance_peak_hz"]
+    assert 7500.0 <= peak_hz <= 8100.0, f"36~39s 齿音峰应精准命中 ~7800Hz，实测 {peak_hz}Hz"
+
+    # 音源质量检测：前 35s 静音、后 35s 含 18kHz 高频，验证全曲分层抽样不误报低码率
+    dur_long = 70.0
+    n_long = int(sr_hi * dur_long)
+    t_long = np.linspace(0.0, dur_long, n_long, endpoint=False, dtype=np.float32)
+    sig_long = np.zeros(n_long, dtype=np.float32)
+    a0 = int(38 * sr_hi)
+    sig_long[a0:] = (
+        0.20 * np.sin(2.0 * np.pi * 2000.0 * t_long[a0:])
+        + 0.04 * np.sin(2.0 * np.pi * 18000.0 * t_long[a0:])
+    ).astype(np.float32)
+    long_p = tmp_path / "long_70s.wav"
+    sf.write(str(long_p), sig_long, sr_hi, subtype="FLOAT")
+    q = inspect_audio_source_quality(long_p)
+    assert q["effective_cutoff_hz"] >= 17500.0 and q["is_low_bitrate_suspect"] is False
+
+
+def test_m0_cli_audit_subcommand_and_exports(tmp_path: Path):
+    import coverharness.dsp as dsp_pkg
+    from coverharness.cli import build_parser, cmd_audit
+
+    assert {"DynamicDeEsserNode", "SectionViMatcherNode", "SpectralPocketMixNode"}.issubset(set(dsp_pkg.__all__))
+    for eng in ("rvc_v2", "seed_vc", "hybrid_router"):
+        tpl = build_recipe_template(character="example_vocalist", engine=eng)
+        validate_convert_recipe(tpl)
+        validate_mix_recipe(tpl)
+        assert "speaker_similarity_auditor" in tpl["audit"]["vocal_auditors"]
+
+    _write_test_tone(tmp_path / "01_input.wav", freq=1000.0)
+    parser = build_parser()
+    args = parser.parse_args(["audit", "--job-dir", str(tmp_path), "--stage", "prep"])
+    cmd_audit(args)
+    assert (tmp_path / "separation_audit.json").is_file()
+
+
+
 

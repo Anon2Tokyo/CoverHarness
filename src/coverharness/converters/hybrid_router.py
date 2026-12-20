@@ -12,6 +12,7 @@ from typing import Any, Dict, List, Optional
 from ..env import log_banner
 from ..interfaces import ConverterPlugin, JobContext
 from ..registry import CONVERTERS
+from .stitch import blend_section_tracks, pad_and_merge_ranges
 
 
 @CONVERTERS.register("hybrid_router")
@@ -52,7 +53,13 @@ class HybridRouterConverter(ConverterPlugin):
 
         # 为涉及到的每种段落类型运行其指定引擎
         active_types = sorted({str(s.get("type", "dense")) for s in sections})
-        rendered: Dict[str, Path] = {}
+        # 按路由键聚合并为各引擎计算所需时间区间（外扩 0.25s 供 120ms 重叠交叉淡化），避免全曲冗余推理
+        src_info = sf.info(str(source_wav))
+        src_dur = src_info.frames / float(src_info.samplerate) if src_info.samplerate > 0 else None
+        route_info: Dict[str, Dict[str, Any]] = {}
+        key_ranges: Dict[str, List[tuple]] = {}
+        type_to_key: Dict[str, str] = {}
+
         for st in active_types:
             route = section_engines.get(st)
             if isinstance(route, dict) and route.get("engine"):
@@ -65,52 +72,49 @@ class HybridRouterConverter(ConverterPlugin):
                 eng_pitch = pitch
 
             cache_key = f"{eng_name}_{eng_pitch}_{hash(str(sorted(eng_params.items()))) & 0xffff:x}"
-            if cache_key not in rendered:
-                out_p = work_dir / f"track_{st}_{eng_name}.wav"
-                print(f"[*] [hybrid_router] 段落 '{st}' -> 引擎 '{eng_name}' (pitch={eng_pitch:+d})")
-                conv = CONVERTERS.create(eng_name)
-                sub_cfg = {
-                    **convert_cfg,
-                    "engine": eng_name,
-                    "pitch": eng_pitch,
-                    "params": eng_params,
-                    "section_overrides": {},
-                }
-                conv.convert(ctx, source_wav, out_p, character_profile, sub_cfg, sections=None)
-                rendered[cache_key] = out_p
-            rendered[st] = rendered[cache_key]
+            type_to_key[st] = cache_key
+            route_info[cache_key] = {"engine": eng_name, "params": eng_params, "pitch": eng_pitch, "st": st}
 
-        # 统一采样率 44100Hz 并在段落边界做 120ms 余弦交叉淡化拼接
+        for sec in sections:
+            st = str(sec.get("type", "dense"))
+            ck = type_to_key[st]
+            key_ranges.setdefault(ck, []).append((float(sec["start_sec"]), float(sec["end_sec"])))
+
+        rendered: Dict[str, Path] = {}
+        for ck, info in route_info.items():
+            eng_name = info["engine"]
+            eng_params = info["params"]
+            eng_pitch = info["pitch"]
+            st_label = info["st"]
+            out_p = work_dir / f"track_{st_label}_{eng_name}.wav"
+            padded = pad_and_merge_ranges(key_ranges.get(ck, []), pad_sec=0.25, max_sec=src_dur)
+            print(f"[*] [hybrid_router] 路由组 '{st_label}' -> 引擎 '{eng_name}' (pitch={eng_pitch:+d}, {len(padded)} 段)")
+            conv = CONVERTERS.create(eng_name)
+            sub_cfg = {
+                **convert_cfg,
+                "engine": eng_name,
+                "pitch": eng_pitch,
+                "params": eng_params,
+                "section_overrides": {},
+                "_allowed_ranges": padded,
+            }
+            conv.convert(ctx, source_wav, out_p, character_profile, sub_cfg, sections=None)
+            rendered[ck] = out_p
+
+        # 统一采样率 44100Hz 并做真正的 120ms 重叠余弦交叉淡化拼接（消除边界 V 型音量凹坑）
         target_sr = 44100
         tracks: Dict[str, Any] = {}
-        max_len = 0
-        for st in active_types:
-            y, sr = sf.read(str(rendered[st]), dtype="float32")
+        loaded_by_key: Dict[str, Any] = {}
+        for ck, path in rendered.items():
+            y, sr = sf.read(str(path), dtype="float32")
             ym = y.mean(axis=1) if y.ndim > 1 else y
             if sr != target_sr:
                 ym = librosa.resample(ym, orig_sr=sr, target_sr=target_sr)
-            tracks[st] = ym
-            max_len = max(max_len, len(ym))
+            loaded_by_key[ck] = ym
+        for st in active_types:
+            tracks[st] = loaded_by_key[type_to_key[st]]
 
-        canvas = np.zeros(max_len, dtype=np.float32)
-        cf = int(round(target_sr * 0.12))
-        for sec in sections:
-            st = str(sec.get("type", "dense"))
-            y = tracks[st]
-            s0 = max(0, int(round(float(sec["start_sec"]) * target_sr)))
-            s1 = min(len(y), int(round(float(sec["end_sec"]) * target_sr)))
-            if s1 <= s0:
-                continue
-            seg = y[s0:s1].copy()
-            f_len = min(cf, len(seg) // 4)
-            if f_len > 1:
-                ramp = 0.5 * (1.0 - np.cos(np.linspace(0, np.pi, f_len, dtype=np.float32)))
-                if s0 > 0:
-                    seg[:f_len] *= ramp
-                if s1 < max_len:
-                    seg[-f_len:] *= ramp[::-1]
-            canvas[s0:s1] += seg
-
+        canvas = blend_section_tracks(tracks, sections, target_sr, crossfade_sec=0.12)
         sf.write(str(output_wav), canvas.astype(np.float32), target_sr, subtype="FLOAT")
         print(f"[✓] hybrid_router 混合拼接完成 -> {output_wav.name} | 耗时: {time.perf_counter() - t0:.2f}s")
         return output_wav

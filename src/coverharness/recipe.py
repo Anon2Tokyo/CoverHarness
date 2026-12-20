@@ -75,16 +75,49 @@ def build_recipe_template(character: str, engine: str = "rvc_v2") -> Dict[str, A
             "gate_fade_ms": 30.0,
             "vad_threshold": 0.008,
         }
+    elif engine == "hybrid_router":
+        convert_params = {
+            "default_engine": "rvc_v2",
+            "default_params": {
+                "index_rate": 0.50,
+                "protect": 0.42,
+                "volume_envelope": 0.20,
+                "f0_method": "rmvpe",
+            },
+            "section_engines": {
+                "sparse": {
+                    "engine": "seed_vc",
+                    "params": {
+                        "ref_key": "soft",
+                        "diffusion_steps": 40,
+                        "cfg_rate": 0.55,
+                        "rms_mix_rate": 0.20,
+                    },
+                },
+                "dense": {
+                    "engine": "rvc_v2",
+                    "params": {
+                        "index_rate": 0.50,
+                        "protect": 0.42,
+                        "volume_envelope": 0.20,
+                        "f0_method": "rmvpe",
+                    },
+                },
+            },
+        }
     else:
         convert_params = {
             "index_rate": 0.50,
-            "protect": 0.40,
+            "protect": 0.42,
             "volume_envelope": 0.20,
             "f0_method": "rmvpe",
+            "formant_shifting": False,
+            "formant_qfrency": 1.0,
+            "formant_timbre": 1.0,
         }
 
     return {
-        "schema_version": "2.0",
+        "schema_version": "2.2",
         "character": character,
         "song_title": "",
         "rationale": "由 AI Agent 根据 song_profile.json 与角色声学档案定制",
@@ -92,7 +125,8 @@ def build_recipe_template(character: str, engine: str = "rvc_v2") -> Dict[str, A
             "engine": engine,
             "pitch": 0,
             "inst_pitch": 0,
-            "dereverb_blend": 0.80,
+            "dereverb_blend": 0.85,
+            "pre_gate_enabled": False,
             "convert_harmony": False,
             "params": convert_params,
             "section_overrides": {},
@@ -100,6 +134,17 @@ def build_recipe_template(character: str, engine: str = "rvc_v2") -> Dict[str, A
         "mix": {
             "use_pure_instrumental": False,
             "vocal_chain": [
+                {
+                    "node": "source_soft_gate",
+                    "enabled": True,
+                    "params": {
+                        "open_threshold": 0.008,
+                        "close_threshold": 0.004,
+                        "pre_hold_ms": 40.0,
+                        "post_hold_ms": 150.0,
+                        "fade_ms": 35.0,
+                    },
+                },
                 {
                     "node": "vocal_rider",
                     "enabled": True,
@@ -111,10 +156,33 @@ def build_recipe_template(character: str, engine: str = "rvc_v2") -> Dict[str, A
                     },
                 },
                 {
+                    "node": "tube_warmth",
+                    "enabled": True,
+                    "params": {
+                        "drive": 1.6,
+                        "bias": 0.07,
+                        "mix": 0.18,
+                        "lp_hz": 7800.0,
+                    },
+                },
+                {
+                    "node": "dynamic_deesser",
+                    "enabled": True,
+                    "params": {
+                        "center_hz": "auto",
+                        "bandwidth_hz": 2600.0,
+                        "threshold_db": -22.0,
+                        "ratio": 3.0,
+                        "max_reduction_db": -4.0,
+                        "attack_ms": 3.0,
+                        "release_ms": 45.0,
+                    },
+                },
+                {
                     "node": "vocal_eq_dynamics",
                     "enabled": True,
                     "params": {
-                        "highpass_hz": 80.0,
+                        "highpass_hz": 85.0,
                         "warm_hz": 240.0,
                         "warm_q": 1.1,
                         "warm_db": 0.0,
@@ -123,7 +191,7 @@ def build_recipe_template(character: str, engine: str = "rvc_v2") -> Dict[str, A
                         "presence_db": 0.0,
                         "air_hz": 10000.0,
                         "air_db": 0.0,
-                        "deesser_intensity": 0.35,
+                        "deesser_intensity": 0.0,
                         "comp_mode": "soft",
                         "comp1_threshold_db": -16.0,
                         "comp1_ratio": 2.5,
@@ -131,6 +199,7 @@ def build_recipe_template(character: str, engine: str = "rvc_v2") -> Dict[str, A
                         "comp2_threshold_db": -22.0,
                         "comp2_ratio": 1.6,
                         "comp2_makeup_db": 0.5,
+                        "output_gain_db": 0.0,
                     },
                 },
                 {
@@ -141,7 +210,7 @@ def build_recipe_template(character: str, engine: str = "rvc_v2") -> Dict[str, A
                         "feedback": 0.18,
                         "wet_level": 0.06,
                         "hp_hz": 300.0,
-                        "lp_hz": 4000.0,
+                        "lp_hz": 3800.0,
                         "duck_enabled": True,
                         "duck_depth_db": 2.8,
                     },
@@ -152,32 +221,38 @@ def build_recipe_template(character: str, engine: str = "rvc_v2") -> Dict[str, A
                     "params": {
                         "engine": "convolution",
                         "ir_preset": "vocal_plate",
-                        "room_size": 0.62,
+                        "room_size": 0.60,
                         "damping": 0.65,
                         "width": 0.88,
-                        "wet_level": 0.22,
+                        "wet_level": 0.18,
                         "pre_delay_ms": "auto_bpm_1_32",
                         "hp_hz": 220.0,
                         "lp_hz": 5200.0,
                         "wet_mid_cut_db": 2.0,
                         "duck_enabled": True,
-                        "duck_depth_db": 2.8,
+                        "duck_depth_db": 2.5,
                         "duck_release_ms": 220.0,
                     },
                 },
             ],
+            "section_overrides": {},
             "balance": {
                 "vocal_gain_db": 0.5,
                 "inst_gain_db": -0.5,
                 "harmony_gain_db": -8.0,
                 "sidechain_enabled": True,
-                "sidechain_mode": "auto",
+                "sidechain_mode": "multiband_ms",
+                "max_duck_db": 2.5,
                 "sidechain_threshold": 0.04,
                 "sidechain_ratio": 1.8,
                 "sidechain_attack_ms": 18.0,
                 "sidechain_release_ms": 200.0,
+                "vi_match_enabled": False,
+                "vi_brightness_offset_db": 0.0,
+                "vi_max_adj_db": 3.5,
             },
             "master": {
+                "mode": "linear_true_peak",
                 "target_lufs": -14.0,
                 "target_tp": -1.0,
                 "target_lra": 14.0,
@@ -188,7 +263,12 @@ def build_recipe_template(character: str, engine: str = "rvc_v2") -> Dict[str, A
             },
         },
         "audit": {
-            "vocal_auditors": ["vocal_artifact_auditor", "vocal_roughness_auditor", "pitch_f0_auditor"],
+            "vocal_auditors": [
+                "vocal_artifact_auditor",
+                "vocal_roughness_auditor",
+                "pitch_f0_auditor",
+                "speaker_similarity_auditor",
+            ],
             "mix_auditors": ["mix_reference_auditor"],
         },
     }

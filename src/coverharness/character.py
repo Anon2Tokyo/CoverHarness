@@ -5,10 +5,58 @@ coverharness/character.py - 角色声学档案加载、模型与多情绪参考�
 """
 
 import json
+import math
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from .env import MODELS_DIR
+
+
+def normalize_character_profile(meta: Dict[str, Any], character: str = "") -> Dict[str, Any]:
+    """
+    标准化角色声学档案，确保运行时始终可读到规范字段（vocal_range / acoustic_traits），
+    同时向后兼容旧示例模板中的 pitch_range_hz 与 timbre_traits 列表，防止静默回退默认值。
+    """
+    out = dict(meta or {})
+    if character:
+        out.setdefault("character", character)
+
+    # 1. 兼容旧版 pitch_range_hz -> 规范 vocal_range
+    vr = out.get("vocal_range")
+    pr = out.get("pitch_range_hz")
+    if (not isinstance(vr, dict) or not vr) and isinstance(pr, dict) and pr:
+        c_min = pr.get("comfortable_min_hz", pr.get("comfort_min"))
+        s_min = pr.get("sweet_spot_min", c_min)
+        s_max = pr.get("sweet_spot_max", pr.get("comfort_max"))
+        c_max = pr.get("comfort_max", s_max)
+        ceil = pr.get("ceiling_hz", c_max)
+
+        mapped: Dict[str, float] = {}
+        if c_min is not None:
+            mapped["comfortable_min_hz"] = float(c_min)
+        if pr.get("target_p50_hz") is not None:
+            mapped["target_p50_hz"] = float(pr["target_p50_hz"])
+        elif s_min is not None and s_max is not None and float(s_min) > 0 and float(s_max) > 0:
+            mapped["target_p50_hz"] = round(math.sqrt(float(s_min) * float(s_max)), 1)
+        if pr.get("target_p90_hz") is not None:
+            mapped["target_p90_hz"] = float(pr["target_p90_hz"])
+        elif s_max is not None:
+            mapped["target_p90_hz"] = float(s_max)
+        if ceil is not None:
+            mapped["ceiling_hz"] = float(ceil)
+        if mapped:
+            out["vocal_range"] = mapped
+
+    # 2. 兼容 timbre_traits / list 形式 -> 规范 acoustic_traits 字符串
+    traits = out.get("acoustic_traits")
+    if traits is None and out.get("timbre_traits") is not None:
+        traits = out.get("timbre_traits")
+    if isinstance(traits, list):
+        out["acoustic_traits"] = ", ".join(str(x).strip() for x in traits if str(x).strip())
+    elif traits is not None:
+        out["acoustic_traits"] = str(traits)
+
+    return out
 
 
 def list_characters() -> List[str]:
@@ -31,7 +79,7 @@ def load_character_profile(character: str) -> Dict[str, Any]:
     meta: Dict[str, Any] = {}
     if meta_path.is_file():
         meta = json.loads(meta_path.read_text(encoding="utf-8"))
-    meta.setdefault("character", character)
+    meta = normalize_character_profile(meta, character=character)
     meta["_char_dir"] = str(char_dir.resolve())
     return meta
 

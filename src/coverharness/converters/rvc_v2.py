@@ -117,8 +117,69 @@ class RvcV2Converter(ConverterPlugin):
         pitch = int(convert_cfg["pitch"])
         base_params = dict(convert_cfg["params"])
         overrides = convert_cfg.get("section_overrides") or {}
+        scoped_ranges = convert_cfg.get("_allowed_ranges")
 
         if not overrides or not sections:
+            if scoped_ranges:
+                src_y, src_sr = sf.read(str(source_wav), dtype="float32")
+                total_dur = len(src_y) / float(src_sr) if src_sr > 0 else 0.0
+                active_dur = sum(max(0.0, float(e) - float(s)) for s, e in scoped_ranges)
+                # 仅当目标区间占全曲 < 75% 时执行按段切片推理，否则直接整轨 1 次推理更省进程启动开销
+                if total_dur > 0 and active_dur < total_dur * 0.75:
+                    import librosa
+
+                    work_dir = ctx.job_dir / f"rvc_scoped_{output_wav.stem}"
+                    work_dir.mkdir(parents=True, exist_ok=True)
+                    pad_sec = 1.5
+                    canvas: Optional[Any] = None
+                    out_sr = src_sr
+                    for idx, (s_sec, e_sec) in enumerate(scoped_ranges):
+                        p0_sec = max(0.0, float(s_sec) - pad_sec)
+                        p1_sec = min(total_dur, float(e_sec) + pad_sec)
+                        if p1_sec - p0_sec < 0.2:
+                            continue
+                        slice_in = work_dir / f"scoped_{idx}_in.wav"
+                        slice_out = work_dir / f"scoped_{idx}_out.wav"
+                        sf.write(
+                            str(slice_in),
+                            src_y[int(round(p0_sec * src_sr)) : int(round(p1_sec * src_sr))],
+                            src_sr,
+                            subtype="FLOAT",
+                        )
+                        _run_applio_infer(slice_in, slice_out, pth_path, index_path, pitch, base_params)
+                        ov_y, ov_sr = sf.read(str(slice_out), dtype="float32")
+                        if canvas is None:
+                            out_sr = ov_sr
+                            out_len = int(round(total_dur * out_sr))
+                            canvas = (
+                                np.zeros((out_len, ov_y.shape[1]), dtype=np.float32)
+                                if ov_y.ndim > 1
+                                else np.zeros(out_len, dtype=np.float32)
+                            )
+                        elif ov_sr != out_sr:
+                            if ov_y.ndim == 1:
+                                ov_y = librosa.resample(ov_y, orig_sr=ov_sr, target_sr=out_sr)
+                            else:
+                                ov_y = np.stack(
+                                    [librosa.resample(ov_y[:, c], orig_sr=ov_sr, target_sr=out_sr) for c in range(ov_y.shape[1])],
+                                    axis=1,
+                                )
+                        trim_head = int(round((float(s_sec) - p0_sec) * out_sr))
+                        s0 = max(0, int(round(float(s_sec) * out_sr)))
+                        s1 = min(int(canvas.shape[0]), int(round(float(e_sec) * out_sr)))
+                        seg_len = s1 - s0
+                        if seg_len <= 0:
+                            continue
+                        seg = ov_y[trim_head : trim_head + seg_len]
+                        if seg.shape[0] < seg_len:
+                            pad_shape = (seg_len - seg.shape[0],) + seg.shape[1:]
+                            seg = np.concatenate([seg, np.zeros(pad_shape, dtype=np.float32)], axis=0)
+                        canvas[s0:s1] = seg
+                    if canvas is not None:
+                        sf.write(str(output_wav), canvas.astype(np.float32), out_sr, subtype="FLOAT")
+                        print(f"[✓] rvc_v2 局部区间转换完成 -> {output_wav.name} | 耗时: {time.perf_counter() - t0:.2f}s")
+                        return output_wav
+
             _run_applio_infer(source_wav, output_wav, pth_path, index_path, pitch, base_params)
             print(f"[✓] rvc_v2 完成 -> {output_wav.name} | 耗时: {time.perf_counter() - t0:.2f}s")
             return output_wav
@@ -162,6 +223,17 @@ class RvcV2Converter(ConverterPlugin):
             _run_applio_infer(slice_in, slice_out, pth_path, index_path, sec_pitch, merged)
 
             ov_y, ov_sr = sf.read(str(slice_out), dtype="float32")
+            if ov_sr != out_sr:
+                import librosa
+
+                if ov_y.ndim == 1:
+                    ov_y = librosa.resample(ov_y, orig_sr=ov_sr, target_sr=out_sr)
+                else:
+                    ov_y = np.stack(
+                        [librosa.resample(ov_y[:, c], orig_sr=ov_sr, target_sr=out_sr) for c in range(ov_y.shape[1])],
+                        axis=1,
+                    )
+                ov_sr = out_sr
             if ov_y.ndim == 1:
                 ov_y = ov_y[:, None]
             trim_head = int(round((s_sec - p0_sec) * ov_sr))

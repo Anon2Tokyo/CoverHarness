@@ -111,11 +111,30 @@ class VocalArtifactAuditor(AuditorPlugin):
             if int(act_s.sum()) < 5:
                 return -90.0, 7200.0
             crest_db = round(_db(float(np.percentile(sib_rms[act_s], 95))) - _db(float(np.median(body_rms[act_s]))), 2)
-            # 定位齿音突发帧的精确主峰频率
-            S_sib = np.abs(np.fft.rfft(y_sib[: min(len(y_sib), rate * 30)] * np.hanning(min(len(y_sib), rate * 30)))) ** 2
-            freqs_s = np.fft.rfftfreq(min(len(y_sib), rate * 30), d=1.0 / rate)
-            m_band = (freqs_s >= 5800.0) & (freqs_s <= 9200.0)
-            peak_hz = float(freqs_s[m_band][int(np.argmax(S_sib[m_band]))]) if np.any(m_band) else 7200.0
+            # 全曲活跃齿音突发帧（P80 以上）加窗平均 PSD，精确定位主峰频率（消除仅扫前 30s 盲区）
+            sib_top_th = float(np.percentile(sib_rms[act_s], 80))
+            burst_idx = np.where(act_s & (sib_rms >= sib_top_th))[0]
+            if len(burst_idx) > 600:
+                burst_idx = burst_idx[np.linspace(0, len(burst_idx) - 1, 600, dtype=int)]
+            win_fft = min(2048, max(512, h_s * 2))
+            hann_s = np.hanning(win_fft).astype(np.float32)
+            psd_acc = np.zeros(win_fft // 2 + 1, dtype=np.float64)
+            valid_cnt = 0
+            for fi in burst_idx:
+                c0 = int(fi * h_s)
+                c1 = c0 + win_fft
+                if c1 > len(y_sib):
+                    c0 = max(0, len(y_sib) - win_fft)
+                    c1 = c0 + win_fft
+                if c1 <= len(y_sib):
+                    psd_acc += np.abs(np.fft.rfft(y_sib[c0:c1] * hann_s)) ** 2
+                    valid_cnt += 1
+            if valid_cnt > 0:
+                freqs_s = np.fft.rfftfreq(win_fft, d=1.0 / rate)
+                m_band = (freqs_s >= 5800.0) & (freqs_s <= 9200.0)
+                peak_hz = float(freqs_s[m_band][int(np.argmax(psd_acc[m_band]))]) if np.any(m_band) else 7200.0
+            else:
+                peak_hz = 7200.0
             return crest_db, round(peak_hz, 1)
 
         src_sib_crest, _ = _sibilance_metrics(src_m, csr)
