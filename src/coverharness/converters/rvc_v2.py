@@ -19,30 +19,6 @@ from ..interfaces import ConverterPlugin, JobContext
 from ..registry import CONVERTERS
 
 
-def _apply_post_pitch_shift(wav_path: Path, semitones: float) -> Path:
-    """Lossless RubberBand post-shift via pedalboard.PitchShift, preserving exact sample length."""
-    import numpy as np
-    import soundfile as sf
-    from pedalboard import Pedalboard, PitchShift
-
-    audio, sr = sf.read(str(wav_path), dtype="float32")
-    orig_len = audio.shape[0]
-    was_1d = audio.ndim == 1
-    if was_1d:
-        audio = audio[:, None]
-
-    board = Pedalboard([PitchShift(semitones=float(semitones))])
-    shifted = board(audio.T, sr).T
-    if shifted.shape[0] > orig_len:
-        shifted = shifted[:orig_len]
-    elif shifted.shape[0] < orig_len:
-        shifted = np.vstack([shifted, np.zeros((orig_len - shifted.shape[0], shifted.shape[1]), dtype=np.float32)])
-
-    out_arr = shifted[:, 0] if was_1d else shifted
-    sf.write(str(wav_path), np.clip(out_arr, -0.99, 0.99), sr, subtype="PCM_16")
-    return wav_path
-
-
 def _run_applio_infer(
     input_wav: Path,
     output_wav: Path,
@@ -62,21 +38,13 @@ def _run_applio_infer(
     f0_method = str(params["f0_method"])
     embedder_model = str(params.get("embedder_model", "contentvec"))
 
-    in_range_offset = int(params.get("in_range_pitch_offset", 0))
-    eff_pitch = pitch + in_range_offset
-
     formant_shift = bool(params.get("formant_shifting", False))
     formant_qfrency = float(params.get("formant_qfrency", 1.0))
     formant_timbre = float(params.get("formant_timbre", 1.0))
 
     fmt_str = f" | formant=({formant_qfrency:.2f},{formant_timbre:.2f})" if formant_shift else ""
-    off_str = (
-        f" | in_range_offset={in_range_offset:+d} (infer={eff_pitch:+d}, post={-in_range_offset:+d})"
-        if in_range_offset != 0
-        else ""
-    )
     print(
-        f"[*] [RVC v2] pitch={pitch:+d}{off_str} | f0={f0_method} | "
+        f"[*] [RVC v2] pitch={pitch:+d} | f0={f0_method} | "
         f"index_rate={index_rate} | protect={protect} | volume_envelope={volume_envelope}{fmt_str}"
     )
     cmd = [
@@ -92,7 +60,7 @@ def _run_applio_infer(
         "--index-path",
         eff_index_path,
         "--pitch",
-        str(eff_pitch),
+        str(pitch),
         "--index-rate",
         str(index_rate),
         "--protect",
@@ -120,9 +88,6 @@ def _run_applio_infer(
     subprocess.run(cmd, cwd=str(APPLIO_DIR), env=os.environ.copy(), check=True)
     if not output_wav.is_file() or output_wav.stat().st_size == 0:
         raise RuntimeError(f"Applio CLI 未生成有效输出: {output_wav}")
-    if in_range_offset != 0:
-        print(f"[*] [RVC v2 回调] RubberBand 无损移回 {-in_range_offset:+d} 半音 -> 目标 Key ({pitch:+d})")
-        _apply_post_pitch_shift(output_wav, -in_range_offset)
     return output_wav
 
 
