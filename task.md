@@ -308,16 +308,16 @@
 
 ## M14：干声精细修复三大升级（`dynamic_resonance_tamer` + `unvoiced_consonant_clarity` + 相对门限 `dynamic_deesser`）
 
-- [ ] **M14.1 升级 `dynamic_deesser` 为「音量无关·相对能量比门限」**
+- [x] **M14.1 升级 `dynamic_deesser` 为「音量无关·相对能量比门限」**
   - 文件：`src/coverharness/dsp/vocal_nodes.py`、`src/coverharness/recipe.py`
   - 改动：新增 `threshold_mode`（`"hybrid" | "relative" | "absolute"`，默认 `"hybrid"`）与 `relative_threshold_db`（默认 `-11.5 dB`）+ `noise_floor_db`（默认 `-52.0 dB`），按 `sib_rms / broadband_rms` 动态识别齿音，彻底修复 `-30 ~ -36 dBFS` 尾声轻唱中齿音漏网的 Bug。
-- [ ] **M14.2 新增 `dynamic_resonance_tamer`（Soothe2 / DyERS 原理自适应频谱共振抑制）**
+- [x] **M14.2 新增 `dynamic_resonance_tamer`（Soothe2 / DyERS 原理自适应频谱共振抑制）**
   - 文件：`src/coverharness/dsp/vocal_nodes.py`、`src/coverharness/dsp/__init__.py`、`src/coverharness/recipe.py`
   - 改动：在 44.1kHz 零相位 WOLA STFT 中，于目标疲劳带（默认 `2000–6200 Hz`）基于 ERB 局部包络差分仅捕捉高出局部频谱包络的针状刺耳共振峰与声码器金属颗粒，经 Attack/Release 时间平滑动态衰减（保留原始相位），柔化听觉疲劳而不损摇滚撕裂张力。
-- [ ] **M14.3 新增 `unvoiced_consonant_clarity`（清辅音高频瞬态保护）**
+- [x] **M14.3 新增 `unvoiced_consonant_clarity`（清辅音高频瞬态保护）**
   - 文件：`src/coverharness/dsp/vocal_nodes.py`、`src/coverharness/dsp/__init__.py`、`src/coverharness/recipe.py`
   - 改动：依据清浊音非周期通道解耦原则，仅在原干声严格判定为纯清辅音（低周期自相关 + 高 ZCR + 高低频能量比 > 阈值，绝不触碰浊音/元音）的短瞬态窗内，对转换干声 `3.2–8.8 kHz` 清晰度包络做极克制微补偿/微回注，根治高音快字辅音发糊且零泄露原唱声纹。
-- [ ] **M14.4 验收与单测**
+- [x] **M14.4 验收与单测**
   - 新增 M14 纯 CPU 单元测试验证：轻唱 `-34 dBFS` 嘶声触发相对门限 de-esser；窄带 3.5kHz 尖峰被 `dynamic_resonance_tamer` 精准压制而宽带平稳谱几乎不受影响；`unvoiced_consonant_clarity` 对浊音正弦波 0 修改、仅提升纯清音高频瞬态。
 
 ---

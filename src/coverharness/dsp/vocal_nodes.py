@@ -650,9 +650,9 @@ class StereoDelaySendNode(DspNodePlugin):
 
 @DSP_NODES.register("dynamic_deesser")
 class DynamicDeEsserNode(DspNodePlugin):
-    """自适应扫频动态去齿音节点（仅衰减 5.5-9.5kHz 齿音瞬态，强制封顶最大衰减量防止气声发闷）"""
+    """自适应扫频动态去齿音节点（支持音量无关相对能量比门限，轻唱尾声与高潮强混全覆盖）"""
 
-    description = "自适应扫频动态去齿音 (center_hz='auto' / threshold_db / max_reduction_db)"
+    description = "自适应扫频动态去齿音 (支持 hybrid/relative/absolute 相对能量比门限，防止轻唱齿音漏网)"
 
     def process(self, ctx: JobContext, inputs: Dict[str, Any], params: Dict[str, Any]) -> Dict[str, Any]:
         import numpy as np
@@ -663,6 +663,9 @@ class DynamicDeEsserNode(DspNodePlugin):
         out_wav = ctx.job_dir / f"dsp_{inputs.get('_step_idx', 0):02d}_deesser.wav"
 
         threshold_db = float(params.get("threshold_db", -22.0))
+        threshold_mode = str(params.get("threshold_mode", "hybrid")).strip().lower()
+        rel_threshold_db = float(params.get("relative_threshold_db", -11.5))
+        noise_floor_db = float(params.get("noise_floor_db", -52.0))
         ratio = max(1.2, float(params.get("ratio", 3.0)))
         max_red_db = -abs(float(params.get("max_reduction_db", -4.0)))
         bw_hz = float(params.get("bandwidth_hz", 2600.0))
@@ -711,14 +714,27 @@ class DynamicDeEsserNode(DspNodePlugin):
         sos = butter(2, [lo_hz / nyq, hi_hz / nyq], btype="band", output="sos")
         sib_band = sosfiltfilt(sos, audio, axis=0).astype(np.float32)
 
-        # 快速包络追踪（5ms 步长）计算动态齿音衰减曲线
+        # 快速包络追踪（5ms 步长）计算动态齿音衰减曲线（支持音量无关相对能量比门限）
         hop = max(1, int(round(sr * 0.005)))
         sib_m = sib_band.mean(axis=1)
         nf = max(1, len(sib_m) // hop)
-        rms = np.sqrt(np.mean(sib_m[: nf * hop].reshape(nf, hop) ** 2, axis=1) + 1e-12)
-        rms_db = 20.0 * np.log10(rms + 1e-9)
+        sib_rms = np.sqrt(np.mean(sib_m[: nf * hop].reshape(nf, hop) ** 2, axis=1) + 1e-12)
+        full_rms = np.sqrt(np.mean(mono[: nf * hop].reshape(nf, hop) ** 2, axis=1) + 1e-12)
+        sib_db = 20.0 * np.log10(sib_rms + 1e-9)
+        full_db = 20.0 * np.log10(full_rms + 1e-9)
 
-        over_db = np.maximum(0.0, rms_db - threshold_db)
+        abs_over = np.maximum(0.0, sib_db - threshold_db)
+        rel_ratio_db = sib_db - full_db
+        rel_over = np.where(full_db >= noise_floor_db, np.maximum(0.0, rel_ratio_db - rel_threshold_db), 0.0)
+
+        if threshold_mode == "absolute":
+            over_db = abs_over
+        elif threshold_mode == "relative":
+            over_db = rel_over
+        else:
+            # hybrid: 兼顾高潮绝对能量封顶与低音量轻唱相对比例防漏网
+            over_db = np.maximum(abs_over, rel_over)
+
         target_red = np.maximum(max_red_db, -over_db * (1.0 - 1.0 / ratio)).astype(np.float32)
 
         a_c = float(np.exp(-5.0 / max(atk_ms, 0.5)))
@@ -740,8 +756,8 @@ class DynamicDeEsserNode(DspNodePlugin):
         sf.write(str(out_wav), out, sr, subtype="FLOAT")
         min_red = float(np.min(smooth_red)) if len(smooth_red) else 0.0
         print(
-            f"[*] [DSP: dynamic_deesser] center={center_hz:.0f}Hz ({lo_hz:.0f}-{hi_hz:.0f}Hz) | "
-            f"th={threshold_db:.1f}dB | max_red={max_red_db:.1f}dB | applied_peak={min_red:.2f}dB"
+            f"[*] [DSP: dynamic_deesser] mode={threshold_mode} | center={center_hz:.0f}Hz ({lo_hz:.0f}-{hi_hz:.0f}Hz) | "
+            f"th={threshold_db:.1f}dB rel_th={rel_threshold_db:.1f}dB | max_red={max_red_db:.1f}dB | applied_peak={min_red:.2f}dB"
         )
         return {**inputs, "vocal_wav": out_wav}
 
@@ -940,6 +956,311 @@ class ParallelVocalCrushNode(DspNodePlugin):
             f"[*] [DSP: parallel_vocal_crush] {hp_hz:.0f}-{lp_hz:.0f}Hz | "
             f"th={threshold_db:.1f}dB ratio={ratio:.1f}:1 (peak_GR={min_gr:.1f}dB) | "
             f"drive={drive:.2f} | mix={mix:.2f}"
+        )
+        return {**inputs, "vocal_wav": out_wav}
+
+
+@DSP_NODES.register("dynamic_resonance_tamer")
+class DynamicResonanceTamerNode(DspNodePlugin):
+    """
+    自适应频谱共振刺耳峰抑制节点（Soothe2 / DyERS 原理，零相位 WOLA STFT）：
+    仅在心理声学疲劳带（默认 2000-6200Hz）通过局部中值包络差分精准捕捉高出基底的窄带刺耳尖峰与声码器金属颗粒，
+    动态柔和削峰并 100% 保留原始相位与宽带摇滚张力。
+    """
+
+    description = "Soothe2/DyERS 级自适应频谱共振抑制 (2.0-6.2kHz 窄带刺耳峰动态柔压，零相位保真)"
+
+    def process(self, ctx: JobContext, inputs: Dict[str, Any], params: Dict[str, Any]) -> Dict[str, Any]:
+        import numpy as np
+        import soundfile as sf
+        from scipy.ndimage import median_filter, uniform_filter1d
+        from scipy.signal import istft, stft
+
+        in_wav = Path(inputs["vocal_wav"])
+        out_wav = ctx.job_dir / f"dsp_{inputs.get('_step_idx', 0):02d}_resonance_tamer.wav"
+
+        depth = max(0.0, min(1.0, float(params.get("depth", 0.55))))
+        max_red_db = -abs(float(params.get("max_reduction_db", -3.5)))
+        if depth <= 1e-4 or abs(max_red_db) <= 0.05:
+            shutil.copy2(in_wav, out_wav)
+            return {**inputs, "vocal_wav": out_wav}
+
+        low_hz = max(400.0, float(params.get("low_hz", 2000.0)))
+        high_hz = float(params.get("high_hz", 6200.0))
+        threshold_db = max(1.0, float(params.get("threshold_db", 4.5)))
+        sharpness_bins = max(5, int(params.get("sharpness_bins", 13)))
+        if sharpness_bins % 2 == 0:
+            sharpness_bins += 1
+        freq_smooth_bins = max(1, int(params.get("freq_smooth_bins", 3)))
+        attack_ms = max(1.0, float(params.get("attack_ms", 8.0)))
+        release_ms = max(10.0, float(params.get("release_ms", 65.0)))
+        noise_floor_db = float(params.get("noise_floor_db", -52.0))
+
+        audio, sr = sf.read(str(in_wav), dtype="float32")
+        if audio.ndim == 1:
+            audio = np.stack([audio, audio], axis=1)
+        n_samples = len(audio)
+        n_fft = 2048
+        hop = 512
+        if n_samples < n_fft:
+            shutil.copy2(in_wav, out_wav)
+            return {**inputs, "vocal_wav": out_wav}
+
+        nyq = sr * 0.5
+        high_hz = min(high_hz, nyq * 0.92)
+        if high_hz <= low_hz + 150.0:
+            shutil.copy2(in_wav, out_wav)
+            return {**inputs, "vocal_wav": out_wav}
+
+        mono = audio.mean(axis=1).astype(np.float32)
+        freqs, _t, Z_mono = stft(mono, fs=sr, window="hann", nperseg=n_fft, noverlap=n_fft - hop)
+        mag = np.abs(Z_mono)
+        # 跨帧相干幅度平滑（~58ms）：抑制随机气声/白噪声的瑞利单帧起伏，仅精准狙击跨帧持续存在的真实刺耳共振峰
+        detect_mag = uniform_filter1d(mag, size=5, axis=1, mode="nearest")
+        mag_db = 20.0 * np.log10(detect_mag + 1e-7)
+
+        # 局部中值 + 轻均滑估算抗尖峰拉偏的真实局部频谱基底包络
+        local_med = median_filter(mag_db, size=(sharpness_bins, 1), mode="nearest")
+        local_env = uniform_filter1d(local_med, size=5, axis=0, mode="nearest")
+
+        # 仅在有效发声帧激活（低于静音底噪不削峰）
+        frame_rms_db = 20.0 * np.log10(np.sqrt(np.mean(mag ** 2, axis=0) + 1e-12) + 1e-9)
+        active_frames = (frame_rms_db >= noise_floor_db).astype(np.float32)
+
+        # 平滑余弦过渡的目标频段权重（彻底避免带通硬边缘振铃）
+        trans_hz = 250.0
+        band_w = np.zeros_like(freqs, dtype=np.float32)
+        for bi, f in enumerate(freqs):
+            if low_hz <= f <= high_hz:
+                band_w[bi] = 1.0
+            elif low_hz - trans_hz < f < low_hz:
+                band_w[bi] = 0.5 * (1.0 - np.cos(np.pi * (f - (low_hz - trans_hz)) / trans_hz))
+            elif high_hz < f < high_hz + trans_hz:
+                band_w[bi] = 0.5 * (1.0 + np.cos(np.pi * (f - high_hz) / trans_hz))
+
+        excess_db = np.maximum(0.0, mag_db - local_env - threshold_db)
+        target_red = np.maximum(max_red_db, -excess_db * depth * band_w[:, None]) * active_frames[None, :]
+
+        # 时间轴 Attack/Release 平滑（每帧 ~11.6ms）
+        frame_ms = (hop / float(sr)) * 1000.0
+        a_c = float(np.exp(-frame_ms / attack_ms))
+        r_c = float(np.exp(-frame_ms / release_ms))
+        smooth_red = np.zeros_like(target_red, dtype=np.float32)
+        cur = np.zeros(target_red.shape[0], dtype=np.float32)
+        for ti in range(target_red.shape[1]):
+            x = target_red[:, ti]
+            coef = np.where(x < cur, a_c, r_c)
+            cur = coef * cur + (1.0 - coef) * x
+            smooth_red[:, ti] = cur
+
+        if freq_smooth_bins > 1:
+            smooth_red = uniform_filter1d(smooth_red, size=freq_smooth_bins, axis=0, mode="nearest")
+
+        gain_mask = np.power(10.0, smooth_red / 20.0).astype(np.float32)
+
+        # 对左右声道施加相同实数增益掩码（100% 保持立体声像与原始相位）
+        out_chs = []
+        for ch in range(audio.shape[1]):
+            _, _, Z_ch = stft(audio[:, ch], fs=sr, window="hann", nperseg=n_fft, noverlap=n_fft - hop)
+            _, y_ch = istft(Z_ch * gain_mask, fs=sr, window="hann", nperseg=n_fft, noverlap=n_fft - hop)
+            if len(y_ch) >= n_samples:
+                y_ch = y_ch[:n_samples]
+            else:
+                y_ch = np.pad(y_ch, (0, n_samples - len(y_ch)))
+            out_chs.append(y_ch.astype(np.float32))
+        out = np.stack(out_chs, axis=1)
+
+        sf.write(str(out_wav), out, sr, subtype="FLOAT")
+        peak_red = float(np.min(smooth_red)) if smooth_red.size else 0.0
+        active_red = smooth_red[band_w > 0.5]
+        mean_red = float(np.mean(active_red)) if active_red.size else 0.0
+        print(
+            f"[*] [DSP: dynamic_resonance_tamer] {low_hz:.0f}-{high_hz:.0f}Hz | "
+            f"th={threshold_db:.1f}dB depth={depth:.2f} | peak_GR={peak_red:.2f}dB mean_GR={mean_red:.2f}dB"
+        )
+        return {**inputs, "vocal_wav": out_wav}
+
+
+@DSP_NODES.register("unvoiced_consonant_clarity")
+class UnvoicedConsonantClarityNode(DspNodePlugin):
+    """
+    清辅音高频瞬态清晰度保护节点（语音学清浊音非周期解耦原则）：
+    严格锁定原唱干声中纯清音瞬态帧（F0=0 / 低自相关周期性 + 高过零率 + 高低频能量比），
+    绝不触碰任何带基频的浊音/元音（0 泄露原唱音色），温和补齐被扩散模型抹软的 3.2-8.8kHz 清辅音咬字清晰度。
+    """
+
+    description = "清辅音高频瞬态保护 (严格纯清音非周期门控，零原唱浊音泄露，修复高音快字吞字)"
+
+    @staticmethod
+    def _detect_unvoiced_mask(
+        src_mono,
+        sr: int,
+        min_rms: float = 0.006,
+        min_zcr: float = 0.15,
+        min_hf_lf_ratio: float = 1.35,
+        max_periodicity: float = 0.42,
+    ):
+        import numpy as np
+        from scipy.ndimage import uniform_filter1d
+        from scipy.signal import butter, sosfiltfilt
+
+        n = len(src_mono)
+        nyq = sr * 0.5
+        hop = max(1, int(round(sr * 0.01)))
+        win = max(hop * 2, int(round(sr * 0.02)))
+        nf = max(1, n // hop)
+        if nyq <= 9500.0 or n < win + 64:
+            return np.zeros(n, dtype=np.float32), 0.0
+
+        sos_lf = butter(2, [120.0 / nyq, 1500.0 / nyq], btype="band", output="sos")
+        sos_hf = butter(2, [3200.0 / nyq, min(9000.0, nyq * 0.92) / nyq], btype="band", output="sos")
+        lf = sosfiltfilt(sos_lf, src_mono).astype(np.float32)
+        hf = sosfiltfilt(sos_hf, src_mono).astype(np.float32)
+
+        lag_min = max(2, int(round(sr / 900.0)))
+        lag_max = min(win - 2, int(round(sr / 75.0)))
+
+        frame_mask = np.zeros(nf, dtype=np.float32)
+        for i in range(nf):
+            s0 = i * hop
+            s1 = min(n, s0 + win)
+            seg = src_mono[s0:s1]
+            if len(seg) < lag_max + 2:
+                continue
+            rms = float(np.sqrt(np.mean(seg ** 2) + 1e-12))
+            if rms < min_rms:
+                continue
+            zcr = float(np.mean(seg[:-1] * seg[1:] < 0.0))
+            if zcr < min_zcr:
+                continue
+            lf_seg = lf[s0:s1]
+            hf_seg = hf[s0:s1]
+            lf_e = float(np.sqrt(np.mean(lf_seg ** 2) + 1e-12))
+            hf_e = float(np.sqrt(np.mean(hf_seg ** 2) + 1e-12))
+            if (hf_e / (lf_e + 1e-9)) < min_hf_lf_ratio:
+                continue
+
+            # 归一化自相关周期性校验：只要存在声带周期振动（浊音/元音），立刻排除！
+            lf_z = lf_seg - float(np.mean(lf_seg))
+            denom = float(np.dot(lf_z, lf_z)) + 1e-12
+            ac = np.correlate(lf_z, lf_z, mode="full")[len(lf_z) - 1 :]
+            max_ac = float(np.max(ac[lag_min : min(lag_max, len(ac))])) / denom if lag_min < len(ac) else 0.0
+            if max_ac <= max_periodicity:
+                frame_mask[i] = 1.0
+
+        uv_pct = float(np.mean(frame_mask > 0.5)) * 100.0
+        # 15ms 极短柔和包络，避免瞬态爆音
+        smooth_f = uniform_filter1d(frame_mask, size=3, mode="nearest")
+        t_f = (np.arange(nf, dtype=np.float32) + 0.5) * hop
+        mask_s = np.interp(np.arange(n, dtype=np.float32), t_f, smooth_f).astype(np.float32)
+        return np.clip(mask_s, 0.0, 1.0), uv_pct
+
+    def process(self, ctx: JobContext, inputs: Dict[str, Any], params: Dict[str, Any]) -> Dict[str, Any]:
+        import numpy as np
+        import soundfile as sf
+        from scipy.signal import butter, sosfiltfilt
+
+        in_wav = Path(inputs["vocal_wav"])
+        out_wav = ctx.job_dir / f"dsp_{inputs.get('_step_idx', 0):02d}_consonant_clarity.wav"
+
+        max_boost_db = max(0.0, min(6.0, float(params.get("max_boost_db", 3.5))))
+        reinject_mix = max(0.0, min(0.35, float(params.get("reinject_mix", 0.16))))
+        if max_boost_db <= 0.05 and reinject_mix <= 1e-3:
+            shutil.copy2(in_wav, out_wav)
+            return {**inputs, "vocal_wav": out_wav}
+
+        src_ref = None
+        if params.get("source_wav"):
+            cand = Path(str(params["source_wav"]))
+            if cand.is_file():
+                src_ref = cand
+        if src_ref is None:
+            for name in ("01_lead_dry.wav", "01_lead_vocals.wav"):
+                cand = ctx.job_dir / name
+                if cand.is_file() and cand.stat().st_size > 10000:
+                    src_ref = cand
+                    break
+        if src_ref is None:
+            shutil.copy2(in_wav, out_wav)
+            return {**inputs, "vocal_wav": out_wav}
+
+        audio, sr = sf.read(str(in_wav), dtype="float32")
+        if audio.ndim == 1:
+            audio = np.stack([audio, audio], axis=1)
+        src_y, ssr = sf.read(str(src_ref), dtype="float32")
+        src_m = src_y.mean(axis=1).astype(np.float32) if src_y.ndim > 1 else src_y.astype(np.float32)
+        if ssr != sr:
+            import librosa
+
+            src_m = librosa.resample(src_m, orig_sr=ssr, target_sr=sr).astype(np.float32)
+
+        n = len(audio)
+        if len(src_m) >= n:
+            src_m = src_m[:n]
+        else:
+            src_m = np.pad(src_m, (0, n - len(src_m)))
+
+        nyq = sr * 0.5
+        if nyq <= 9500.0 or n < 1024:
+            shutil.copy2(in_wav, out_wav)
+            return {**inputs, "vocal_wav": out_wav}
+
+        uv_mask, uv_pct = self._detect_unvoiced_mask(
+            src_m,
+            sr=sr,
+            min_rms=float(params.get("min_rms", 0.006)),
+            min_zcr=float(params.get("min_zcr", 0.15)),
+            min_hf_lf_ratio=float(params.get("min_hf_lf_ratio", 1.35)),
+            max_periodicity=float(params.get("max_periodicity", 0.42)),
+        )
+        if float(np.max(uv_mask)) < 0.05:
+            shutil.copy2(in_wav, out_wav)
+            print("[*] [DSP: unvoiced_consonant_clarity] 未检测到显著纯清音瞬态，直通")
+            return {**inputs, "vocal_wav": out_wav}
+
+        # 提取 3.2-8.8kHz 口腔清辅音清晰度带通
+        lo_hz = max(2500.0, float(params.get("clarity_low_hz", 3200.0)))
+        hi_hz = min(nyq * 0.92, float(params.get("clarity_high_hz", 8800.0)))
+        sos_c = butter(2, [lo_hz / nyq, hi_hz / nyq], btype="band", output="sos")
+        voc_hf = sosfiltfilt(sos_c, audio, axis=0).astype(np.float32)
+        src_hf = sosfiltfilt(sos_c, src_m).astype(np.float32)
+
+        # 全曲活跃段响度对齐，防止原干声与转换干声参考电平不一致
+        voc_m = audio.mean(axis=1)
+        act_v = np.abs(voc_m) > 0.015
+        act_s = np.abs(src_m) > 0.015
+        if int(np.sum(act_v)) > 200 and int(np.sum(act_s)) > 200:
+            lvl_scale = float(np.sqrt(np.mean(voc_m[act_v] ** 2))) / (float(np.sqrt(np.mean(src_m[act_s] ** 2))) + 1e-9)
+            lvl_scale = float(np.clip(lvl_scale, 0.25, 4.0))
+        else:
+            lvl_scale = 1.0
+        src_hf_aligned = src_hf * lvl_scale
+
+        # 1) 逐 10ms 帧计算转换干声在清音瞬态中缺失的高频包络补齐增益（仅在变暗变糊时补，绝不过冲）
+        hop = max(1, int(round(sr * 0.01)))
+        nf = max(1, n // hop)
+        vh_rms = np.sqrt(np.mean(voc_hf[: nf * hop].mean(axis=1).reshape(nf, hop) ** 2, axis=1) + 1e-12)
+        sh_rms = np.sqrt(np.mean(src_hf_aligned[: nf * hop].reshape(nf, hop) ** 2, axis=1) + 1e-12)
+        deficit_db = np.clip(20.0 * np.log10((sh_rms + 1e-6) / (vh_rms + 1e-6)), 0.0, max_boost_db)
+        t_f = (np.arange(nf, dtype=np.float32) + 0.5) * hop
+        boost_db_s = np.interp(np.arange(n, dtype=np.float32), t_f, deficit_db).astype(np.float32)
+        boost_lin = (np.power(10.0, (boost_db_s * uv_mask) / 20.0) - 1.0).astype(np.float32)
+
+        # 2) 仅在纯清音非周期瞬态窗内温和回补清晰度（boost + 极克制摩擦瞬态对齐）
+        out = (
+            audio
+            + voc_hf * boost_lin[:, None]
+            + (src_hf_aligned * uv_mask * reinject_mix)[:, None]
+        ).astype(np.float32)
+
+        peak = float(np.max(np.abs(out)))
+        if peak > 0.97:
+            out = (out * (0.97 / peak)).astype(np.float32)
+
+        sf.write(str(out_wav), out, sr, subtype="FLOAT")
+        print(
+            f"[*] [DSP: unvoiced_consonant_clarity] unvoiced={uv_pct:.2f}% | "
+            f"{lo_hz:.0f}-{hi_hz:.0f}Hz | max_boost=+{max_boost_db:.1f}dB | reinject={reinject_mix:.2f}"
         )
         return {**inputs, "vocal_wav": out_wav}
 

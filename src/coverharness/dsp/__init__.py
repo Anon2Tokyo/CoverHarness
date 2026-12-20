@@ -8,11 +8,13 @@ from .mix_nodes import (
 from .vocal_nodes import (
     BreathControllerNode,
     DynamicDeEsserNode,
+    DynamicResonanceTamerNode,
     ParallelVocalCrushNode,
     SourceSoftGateNode,
     StereoDelaySendNode,
     StudioReverbSendNode,
     TubeWarmthNode,
+    UnvoicedConsonantClarityNode,
     VocalEqDynamicsNode,
     VocalRiderNode,
 )
@@ -20,6 +22,8 @@ from .vocal_nodes import (
 __all__ = [
     "SourceSoftGateNode",
     "BreathControllerNode",
+    "UnvoicedConsonantClarityNode",
+    "DynamicResonanceTamerNode",
     "ParallelVocalCrushNode",
     "VocalRiderNode",
     "DynamicDeEsserNode",

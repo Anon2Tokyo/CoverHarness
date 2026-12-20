@@ -1710,6 +1710,112 @@ def test_m13_seedvc_scientific_bridge_slerp_and_f0_filter(tmp_path: Path):
     assert tpl["convert"]["params"]["f0_smooth_cutoff_hz"] == 10.0
 
 
+def test_m14_vocal_precision_dsp_nodes(tmp_path: Path):
+    from scipy.signal import butter, sosfilt
+
+    sr = 44100
+    ctx = JobContext(job_dir=tmp_path, ffmpeg_bin="ffmpeg", ffprobe_bin="ffprobe")
+    rng = np.random.default_rng(2026)
+
+    # 1. dynamic_deesser 相对能量比门限：在 -34 dBFS 轻唱尾声嘶声仍能精准触发，且不损伤低频元音
+    dur = 1.6
+    n = int(sr * dur)
+    t = np.linspace(0.0, dur, n, endpoint=False, dtype=np.float32)
+    # 0.0~0.7s: -34 dBFS 轻唱纯齿音（7.2kHz 窄带噪声）; 0.9~1.5s: 正常响度 320Hz 元音
+    sos_s = butter(3, [6400.0 / (0.5 * sr), 8200.0 / (0.5 * sr)], btype="band", output="sos")
+    sib_noise = sosfilt(sos_s, rng.standard_normal(n)).astype(np.float32)
+    sib_noise = sib_noise / (float(np.sqrt(np.mean(sib_noise ** 2))) + 1e-9)
+    sig_de = np.zeros(n, dtype=np.float32)
+    sig_de[int(0.05 * sr) : int(0.70 * sr)] = 0.020 * sib_noise[int(0.05 * sr) : int(0.70 * sr)]  # ~ -34 dBFS
+    sig_de[int(0.90 * sr) : int(1.50 * sr)] = 0.22 * np.sin(2.0 * np.pi * 320.0 * t[int(0.90 * sr) : int(1.50 * sr)])
+    de_wav = tmp_path / "quiet_sib.wav"
+    sf.write(str(de_wav), np.stack([sig_de, sig_de], axis=1), sr, subtype="FLOAT")
+
+    de_abs = DSP_NODES.create("dynamic_deesser").process(
+        ctx,
+        {"vocal_wav": de_wav, "_step_idx": 1},
+        {"center_hz": 7200.0, "bandwidth_hz": 2800.0, "threshold_mode": "absolute", "threshold_db": -26.0, "max_reduction_db": -6.0},
+    )
+    de_hyb = DSP_NODES.create("dynamic_deesser").process(
+        ctx,
+        {"vocal_wav": de_wav, "_step_idx": 2},
+        {
+            "center_hz": 7200.0,
+            "bandwidth_hz": 2800.0,
+            "threshold_mode": "hybrid",
+            "threshold_db": -26.0,
+            "relative_threshold_db": -11.5,
+            "ratio": 4.0,
+            "max_reduction_db": -6.0,
+        },
+    )
+    y_abs, _ = sf.read(str(de_abs["vocal_wav"]), dtype="float32")
+    y_hyb, _ = sf.read(str(de_hyb["vocal_wav"]), dtype="float32")
+    s_orig = float(np.sqrt(np.mean(sig_de[int(0.15 * sr) : int(0.60 * sr)] ** 2)))
+    s_abs = float(np.sqrt(np.mean(y_abs[int(0.15 * sr) : int(0.60 * sr), 0] ** 2)))
+    s_hyb = float(np.sqrt(np.mean(y_hyb[int(0.15 * sr) : int(0.60 * sr), 0] ** 2)))
+    v_orig = float(np.sqrt(np.mean(sig_de[int(1.0 * sr) : int(1.4 * sr)] ** 2)))
+    v_hyb = float(np.sqrt(np.mean(y_hyb[int(1.0 * sr) : int(1.4 * sr), 0] ** 2)))
+    assert abs(s_abs - s_orig) / s_orig < 0.05, "旧绝对门限在 -34dBFS 轻唱段确实无法触发"
+    assert 20.0 * np.log10((s_hyb + 1e-9) / (s_orig + 1e-9)) <= -2.5, "hybrid 相对门限应在 -34dBFS 轻唱齿音触发 >=2.5dB 衰减"
+    assert abs(v_hyb - v_orig) / v_orig < 0.03, "320Hz 元音段应保持几乎零衰减"
+
+    # 2. dynamic_resonance_tamer：精准削掉 3500Hz 尖锐窄带刺耳峰，同时几乎不动宽带平稳噪声
+    white = (0.04 * rng.standard_normal(n)).astype(np.float32)
+    spike = (0.16 * np.sin(2.0 * np.pi * 3500.0 * t)).astype(np.float32)
+    harsh_sig = white + spike
+    harsh_wav = tmp_path / "harsh_in.wav"
+    sf.write(str(harsh_wav), np.stack([harsh_sig, harsh_sig], axis=1), sr, subtype="FLOAT")
+
+    tamed = DSP_NODES.create("dynamic_resonance_tamer").process(
+        ctx,
+        {"vocal_wav": harsh_wav, "_step_idx": 3},
+        {"low_hz": 2000.0, "high_hz": 6200.0, "threshold_db": 4.0, "depth": 0.65, "max_reduction_db": -4.0},
+    )
+    yt, _ = sf.read(str(tamed["vocal_wav"]), dtype="float32")
+    S_in = np.abs(np.fft.rfft(harsh_sig * np.hanning(n))) ** 2
+    S_out = np.abs(np.fft.rfft(yt[:, 0] * np.hanning(n))) ** 2
+    frq = np.fft.rfftfreq(n, d=1.0 / sr)
+    pk_in = float(np.sum(S_in[(frq >= 3440.0) & (frq <= 3560.0)]))
+    pk_out = float(np.sum(S_out[(frq >= 3440.0) & (frq <= 3560.0)]))
+    base_in = float(np.sum(S_in[(frq >= 2300.0) & (frq <= 2900.0)]))
+    base_out = float(np.sum(S_out[(frq >= 2300.0) & (frq <= 2900.0)]))
+    assert 10.0 * np.log10((pk_out + 1e-12) / (pk_in + 1e-12)) <= -2.0, "3500Hz 针状刺耳共振峰应被明显削低"
+    assert abs(10.0 * np.log10((base_out + 1e-12) / (base_in + 1e-12))) < 0.6, "无尖峰的平稳频带应基本不受损失"
+
+    # 3. unvoiced_consonant_clarity：对 350Hz 浊音零修改，仅救活被抹暗的纯清音高频摩擦瞬态
+    sos_uv = butter(3, [4000.0 / (0.5 * sr), 8000.0 / (0.5 * sr)], btype="band", output="sos")
+    uv_fric = sosfilt(sos_uv, rng.standard_normal(n)).astype(np.float32)
+    uv_fric = 0.12 * uv_fric / (float(np.sqrt(np.mean(uv_fric ** 2))) + 1e-9)
+
+    src_lead = np.zeros(n, dtype=np.float32)
+    conv_lead = np.zeros(n, dtype=np.float32)
+    # 0.1~0.4s: 纯清辅音（转换版被抹暗至 35%）；0.6~1.4s: 350Hz 浊音元音
+    src_lead[int(0.1 * sr) : int(0.4 * sr)] = uv_fric[int(0.1 * sr) : int(0.4 * sr)]
+    conv_lead[int(0.1 * sr) : int(0.4 * sr)] = 0.35 * uv_fric[int(0.1 * sr) : int(0.4 * sr)]
+    vowel = 0.25 * np.sin(2.0 * np.pi * 350.0 * t[int(0.6 * sr) : int(1.4 * sr)])
+    src_lead[int(0.6 * sr) : int(1.4 * sr)] = vowel
+    conv_lead[int(0.6 * sr) : int(1.4 * sr)] = vowel
+
+    src_dry_p = tmp_path / "01_lead_dry.wav"
+    conv_p = tmp_path / "conv_dull.wav"
+    sf.write(str(src_dry_p), src_lead, sr, subtype="FLOAT")
+    sf.write(str(conv_p), np.stack([conv_lead, conv_lead], axis=1), sr, subtype="FLOAT")
+
+    clr = DSP_NODES.create("unvoiced_consonant_clarity").process(
+        ctx,
+        {"vocal_wav": conv_p, "_step_idx": 4},
+        {"max_boost_db": 3.5, "reinject_mix": 0.18},
+    )
+    yc, _ = sf.read(str(clr["vocal_wav"]), dtype="float32")
+    uv_before = float(np.sqrt(np.mean(conv_lead[int(0.15 * sr) : int(0.35 * sr)] ** 2)))
+    uv_after = float(np.sqrt(np.mean(yc[int(0.15 * sr) : int(0.35 * sr), 0] ** 2)))
+    vw_diff = float(np.max(np.abs(yc[int(0.7 * sr) : int(1.3 * sr), 0] - conv_lead[int(0.7 * sr) : int(1.3 * sr)])))
+    assert uv_after > uv_before * 1.45, f"清辅音清晰度恢复不足: before={uv_before:.4f}, after={uv_after:.4f}"
+    assert vw_diff < 1e-4, f"浊音元音段绝不允许被修改: max_diff={vw_diff:.6f}"
+
+
+
 
 
 
