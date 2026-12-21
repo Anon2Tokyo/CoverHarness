@@ -1278,3 +1278,104 @@ class UnvoicedConsonantClarityNode(DspNodePlugin):
         return {**inputs, "vocal_wav": out_wav}
 
 
+@DSP_NODES.register("vocal_stereo_doubler")
+class VocalStereoDoublerNode(DspNodePlugin):
+    """
+    录音棚 ADT / Micro-Pitch 立体声微叠唱节点（纯翻唱角色自建宽声场厚度，零原唱残留）：
+    采用左右非对称 Haas 微延迟（默认 13.5ms / 21.5ms）+ 非谐波正交慢速 LFO 调制（自然多普勒微失谐，无 FFT 金属味）
+    + 280–4800Hz 零相位带通（避开低频浑浊与齿音双影）+ 高 Side/极低 Mid 注入（单声道合并几乎零梳状滤波）。
+    作为空间效果发送层，透传 dry_vocal_wav 不污染声纹与干湿比审计。
+    """
+
+    description = "ADT 立体声微叠唱增厚（无原唱残留、单声道防梳状滤波，适合高复调歌曲关闭原唱和声后副歌补厚度）"
+
+    def process(self, ctx: JobContext, inputs: Dict[str, Any], params: Dict[str, Any]) -> Dict[str, Any]:
+        import numpy as np
+        import soundfile as sf
+        from scipy.signal import butter, sosfiltfilt
+
+        in_wav = Path(inputs["vocal_wav"])
+        out_wav = ctx.job_dir / f"dsp_{inputs.get('_step_idx', 0):02d}_doubler.wav"
+        dry_ref = inputs.get("dry_vocal_wav") or in_wav
+
+        wet_level = max(0.0, min(0.65, float(params.get("wet_level", 0.15))))
+        if wet_level <= 1e-4:
+            shutil.copy2(in_wav, out_wav)
+            return {**inputs, "dry_vocal_wav": dry_ref, "vocal_wav": out_wav}
+
+        delay_l_ms = max(5.0, min(40.0, float(params.get("delay_left_ms", 13.5))))
+        delay_r_ms = max(5.0, min(45.0, float(params.get("delay_right_ms", 21.5))))
+        mod_rate_hz = max(0.05, min(2.5, float(params.get("mod_rate_hz", 0.38))))
+        mod_depth_ms = max(0.0, min(3.5, float(params.get("mod_depth_ms", 1.1))))
+        hp_hz = max(80.0, float(params.get("hp_hz", 280.0)))
+        lp_hz = float(params.get("lp_hz", 4800.0))
+        mid_keep = max(0.0, min(0.6, float(params.get("mid_keep", 0.10))))
+        duck_enabled = bool(params.get("duck_enabled", True))
+        duck_depth_db = max(0.0, min(8.0, float(params.get("duck_depth_db", 2.5))))
+
+        audio, sr = sf.read(str(in_wav), dtype="float32")
+        if audio.ndim == 1:
+            audio = np.stack([audio, audio], axis=1)
+        n = len(audio)
+        nyq = sr * 0.5
+        if n < 256 or nyq <= hp_hz * 1.5:
+            shutil.copy2(in_wav, out_wav)
+            return {**inputs, "dry_vocal_wav": dry_ref, "vocal_wav": out_wav}
+
+        mono = audio.mean(axis=1).astype(np.float64)
+        lo_n = max(1e-4, min(hp_hz / nyq, 0.85))
+        hi_n = max(lo_n + 0.02, min(lp_hz / nyq, 0.92))
+        sos_bp = butter(2, [lo_n, hi_n], btype="band", output="sos")
+        padlen = min(n - 1, 3 * (2 * len(sos_bp) + 1))
+        bp = sosfiltfilt(sos_bp, mono, padlen=padlen)
+
+        idx = np.arange(n, dtype=np.float64)
+        t = idx / float(sr)
+        dl_samp = (delay_l_ms / 1000.0) * sr + (mod_depth_ms / 1000.0) * sr * np.sin(2.0 * np.pi * mod_rate_hz * t)
+        dr_samp = (delay_r_ms / 1000.0) * sr + (mod_depth_ms / 1000.0) * sr * np.sin(
+            2.0 * np.pi * (mod_rate_hz * 1.17) * t + 0.5 * np.pi
+        )
+
+        wl = np.interp(idx - dl_samp, idx, bp, left=0.0, right=0.0)
+        wr = np.interp(idx - dr_samp, idx, bp, left=0.0, right=0.0)
+
+        # 高 Side / 极低 Mid 注入：立体声宽阔丰满，单声道求和几乎零梳状滤波
+        w_mid = 0.5 * (wl + wr) * mid_keep
+        w_side = 0.5 * (wl - wr)
+        wet = np.stack([w_mid + w_side, w_mid - w_side], axis=1).astype(np.float32)
+
+        if duck_enabled and duck_depth_db > 0.05:
+            hop = max(1, int(round(sr * 0.01)))
+            nf = max(1, n // hop)
+            env_f = np.sqrt(np.mean(mono[: nf * hop].reshape(nf, hop) ** 2, axis=1) + 1e-12)
+            p85 = max(float(np.percentile(env_f, 85)), 0.01)
+            norm_e = np.clip((env_f - p85 * 0.15) / (p85 * 1.2 + 1e-6), 0.0, 1.0)
+            a_c = float(np.exp(-10.0 / 12.0))
+            r_c = float(np.exp(-10.0 / 140.0))
+            sm = np.zeros(nf, dtype=np.float32)
+            cur = 0.0
+            for i_f in range(nf):
+                x = float(norm_e[i_f])
+                c = a_c if x > cur else r_c
+                cur = c * cur + (1.0 - c) * x
+                sm[i_f] = cur
+            t_f = (np.arange(nf, dtype=np.float32) + 0.5) * hop
+            duck_s = np.interp(np.arange(n, dtype=np.float32), t_f, sm).astype(np.float32)
+            duck_lin = (10.0 ** (-duck_depth_db * duck_s / 20.0)).astype(np.float32)
+            wet = wet * duck_lin[:, None]
+
+        out = (audio + wet * wet_level).astype(np.float32)
+        peak = float(np.max(np.abs(out)))
+        if peak > 0.97:
+            out = (out * (0.97 / peak)).astype(np.float32)
+
+        sf.write(str(out_wav), out, sr, subtype="FLOAT")
+        print(
+            f"[*] [DSP: vocal_stereo_doubler] L/R={delay_l_ms:.1f}/{delay_r_ms:.1f}ms "
+            f"mod={mod_rate_hz:.2f}Hz/{mod_depth_ms:.1f}ms | {hp_hz:.0f}-{lp_hz:.0f}Hz | "
+            f"mid_keep={mid_keep:.2f} | wet={wet_level:.2f}"
+        )
+        return {**inputs, "dry_vocal_wav": dry_ref, "vocal_wav": out_wav}
+
+
+

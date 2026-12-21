@@ -977,15 +977,56 @@ def analyze_phrase_routing(
     }
 
 
-def analyze_harmony_polyphony(bg_mono, sr: int) -> Dict[str, Any]:
+def analyze_harmony_polyphony(
+    bg_mono,
+    sr: int,
+    vocal_mono=None,
+    src_f0_p50_hz: float = 0.0,
+    target_f0_p50_hz: float = 0.0,
+) -> Dict[str, Any]:
     """
-    评估和声轨 (backing_vocals.wav) 的多声部/复调复杂度，判断能否安全送入单音人声转换模型 (Seed-VC / RVC)。
-    原理：在活跃和声帧上计算功率锐化 Chroma 分布，统计同时出现的强音级数与有效音级困惑度 (exp(H))：
-      - 单声部干净和声：主音级集中 (eff_pcs ~ 1.1-2.0, polyphony_score < 0.42) -> convert_harmony_safe=True
-      - 多声部和弦/男女混声合唱：多个音级同时高能量 (eff_pcs >= 2.6, polyphony_score >= 0.42) -> convert_harmony_safe=False
+    评估和声轨 (backing_vocals.wav) 的多声部/复调复杂度与原唱泄漏风险，判断和声路由策略：
+      - 单声部干净和声：主音级集中 (polyphony_score < 0.42) -> convert_harmony_safe=True, recommended='converted'
+      - 多声部和弦/混声叠唱：强行转单音模型易劈音 -> convert_harmony_safe=False；
+        若同时属于高响度原唱叠唱 (峰值窗口 >= 主唱 -6dB) 或跨音域/跨性别翻唱 (>= 4.5st)，
+        则严禁保留原唱和声 (original_harmony_leak_risk='high')，推荐 source='none' + 副歌 vocal_stereo_doubler。
     """
     import librosa
     import numpy as np
+
+    # 测算和声相对主唱的整体与局部峰值窗口（5s 滑窗 P90）电平差，专抓「主歌无和声、副歌叠唱比主唱还响」场景
+    harm_to_voc_db: Optional[float] = None
+    harm_peak_to_voc_db: Optional[float] = None
+    if bg_mono is not None and vocal_mono is not None and len(bg_mono) >= sr and len(vocal_mono) >= sr:
+        n_cmp = min(len(bg_mono), len(vocal_mono))
+        bg_c = bg_mono[:n_cmp].astype(np.float32)
+        vo_c = vocal_mono[:n_cmp].astype(np.float32)
+        bg_all_rms = float(np.sqrt(np.mean(bg_c ** 2)))
+        vo_all_rms = float(np.sqrt(np.mean(vo_c ** 2)))
+        if vo_all_rms > 1e-6:
+            harm_to_voc_db = round(_safe_db(bg_all_rms) - _safe_db(vo_all_rms), 2)
+        win_n = max(1, int(sr * 5.0))
+        hop_n = max(1, int(sr * 2.5))
+        if n_cmp >= win_n:
+            diffs = []
+            for s0 in range(0, n_cmp - win_n + 1, hop_n):
+                b_seg = bg_c[s0 : s0 + win_n]
+                v_seg = vo_c[s0 : s0 + win_n]
+                br = float(np.sqrt(np.mean(b_seg ** 2)))
+                vr = float(np.sqrt(np.mean(v_seg ** 2)))
+                if br >= 0.012 and vr >= 0.012:
+                    diffs.append(_safe_db(br) - _safe_db(vr))
+            if diffs:
+                harm_peak_to_voc_db = round(float(np.percentile(diffs, 90)), 2)
+
+    cross_reg_st = 0.0
+    if src_f0_p50_hz > 40.0 and target_f0_p50_hz > 40.0:
+        cross_reg_st = round(abs(12.0 * float(np.log2(target_f0_p50_hz / src_f0_p50_hz))), 2)
+    is_cross_register = bool(cross_reg_st >= 4.5)
+    is_prominent_orig = bool(
+        (harm_peak_to_voc_db is not None and harm_peak_to_voc_db >= -6.0)
+        or (harm_to_voc_db is not None and harm_to_voc_db >= -8.0)
+    )
 
     if bg_mono is None or len(bg_mono) < max(4096, sr // 2):
         return {
@@ -995,6 +1036,11 @@ def analyze_harmony_polyphony(bg_mono, sr: int) -> Dict[str, Any]:
             "effective_pitch_classes_median": 0.0,
             "multi_voice_frame_pct": 0.0,
             "convert_harmony_safe": False,
+            "harmony_to_vocal_db": harm_to_voc_db,
+            "harmony_peak_window_to_vocal_db": harm_peak_to_voc_db,
+            "cross_register_semitones": cross_reg_st,
+            "original_harmony_leak_risk": "low",
+            "recommended_harmony_source": "none",
             "reason": "和声轨过短或为空",
         }
 
@@ -1009,6 +1055,11 @@ def analyze_harmony_polyphony(bg_mono, sr: int) -> Dict[str, Any]:
             "effective_pitch_classes_median": 0.0,
             "multi_voice_frame_pct": 0.0,
             "convert_harmony_safe": False,
+            "harmony_to_vocal_db": harm_to_voc_db,
+            "harmony_peak_window_to_vocal_db": harm_peak_to_voc_db,
+            "cross_register_semitones": cross_reg_st,
+            "original_harmony_leak_risk": "low",
+            "recommended_harmony_source": "none",
             "reason": "和声轨帧数不足",
         }
 
@@ -1023,6 +1074,11 @@ def analyze_harmony_polyphony(bg_mono, sr: int) -> Dict[str, Any]:
             "effective_pitch_classes_median": 0.0,
             "multi_voice_frame_pct": 0.0,
             "convert_harmony_safe": False,
+            "harmony_to_vocal_db": harm_to_voc_db,
+            "harmony_peak_window_to_vocal_db": harm_peak_to_voc_db,
+            "cross_register_semitones": cross_reg_st,
+            "original_harmony_leak_risk": "low",
+            "recommended_harmony_source": "none",
             "reason": "无足够活跃和声唱段",
         }
 
@@ -1037,6 +1093,11 @@ def analyze_harmony_polyphony(bg_mono, sr: int) -> Dict[str, Any]:
             "effective_pitch_classes_median": 0.0,
             "multi_voice_frame_pct": 0.0,
             "convert_harmony_safe": False,
+            "harmony_to_vocal_db": harm_to_voc_db,
+            "harmony_peak_window_to_vocal_db": harm_peak_to_voc_db,
+            "cross_register_semitones": cross_reg_st,
+            "original_harmony_leak_risk": "low",
+            "recommended_harmony_source": "none",
             "reason": "无足够活跃和声帧",
         }
 
@@ -1066,11 +1127,20 @@ def analyze_harmony_polyphony(bg_mono, sr: int) -> Dict[str, Any]:
         )
     )
     safe = bool(poly_score < 0.42 and multi_frac < 0.45)
-    reason = (
-        "和声轨以干净单声部为主，可安全开启 convert_harmony=true 转成角色自唱和声"
-        if safe
-        else "检测到明显多声部和弦/混声叠唱，强行转单音模型易劈音，建议保留原唱移调和声并 M/S 摆至两侧"
-    )
+    leak_risk = "high" if (is_prominent_orig or is_cross_register) else ("medium" if (harm_peak_to_voc_db is not None and harm_peak_to_voc_db >= -10.0) else "low")
+    if safe:
+        rec_src = "converted"
+        reason = "和声轨以干净单声部为主，可安全开启 convert_harmony=true 转成角色自唱和声"
+    elif leak_risk == "high":
+        rec_src = "none"
+        reason = (
+            f"检测到复调和声且存在高原唱泄漏风险（局部峰值和声/主唱={harm_peak_to_voc_db}dB, 跨音域={cross_reg_st:.1f}st）；"
+            "严禁保留高电平原唱和声，建议设 mix.harmony.source='none' 并在副歌按需启用 vocal_stereo_doubler 用角色自身声线补足宽度"
+        )
+    else:
+        rec_src = "original"
+        reason = "检测到多声部轻氛围和声且与目标音域接近，可保留移调原唱和声但需压低增益 (gain_db <= -8.0, mid_scale <= 0.65) 防原唱抢戏"
+
     return {
         "measured": True,
         "polyphony_score": round(poly_score, 3),
@@ -1078,5 +1148,10 @@ def analyze_harmony_polyphony(bg_mono, sr: int) -> Dict[str, Any]:
         "effective_pitch_classes_median": round(med_eff, 2),
         "multi_voice_frame_pct": round(multi_frac * 100.0, 1),
         "convert_harmony_safe": safe,
+        "harmony_to_vocal_db": harm_to_voc_db,
+        "harmony_peak_window_to_vocal_db": harm_peak_to_voc_db,
+        "cross_register_semitones": cross_reg_st,
+        "original_harmony_leak_risk": leak_risk,
+        "recommended_harmony_source": rec_src,
         "reason": reason,
     }

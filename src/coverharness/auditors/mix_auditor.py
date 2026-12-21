@@ -333,10 +333,85 @@ class MixReferenceAuditor(AuditorPlugin):
             except Exception:
                 pass
 
+        # 4.5 原唱和声泄漏硬审计（防止跨性别或强原唱叠唱以高电平混入成品造成原唱幽灵声）
+        harm_source = str(targets.get("harmony_source", "none")).lower()
+        harm_wav_t = Path(targets["harmony_wav"]) if targets.get("harmony_wav") else None
+        effective_orig_harmony_peak_to_vocal_db: Optional[float] = None
+        is_cross_register_cover = False
+        if harm_source in ("original", "embedded_in_inst") and harm_wav_t and harm_wav_t.is_file() and voc_p.is_file():
+            try:
+                hy_a, hsr_a = sf.read(str(harm_wav_t), dtype="float32")
+                vy_a, vsr_a = sf.read(str(voc_p), dtype="float32")
+                if hy_a.ndim == 1:
+                    hy_a = np.stack([hy_a, hy_a], axis=1)
+                if vy_a.ndim == 1:
+                    vy_a = np.stack([vy_a, vy_a], axis=1)
+                if hsr_a != vsr_a:
+                    import librosa
+
+                    hy_a = np.stack(
+                        [
+                            librosa.resample(hy_a[:, 0], orig_sr=hsr_a, target_sr=vsr_a),
+                            librosa.resample(hy_a[:, 1], orig_sr=hsr_a, target_sr=vsr_a),
+                        ],
+                        axis=1,
+                    ).astype(np.float32)
+                    hsr_a = vsr_a
+                h_cfg_a = targets.get("harmony_cfg") or {}
+                h_mid_s = float(h_cfg_a.get("mid_scale", 0.85)) if harm_source == "original" else 1.0
+                h_side_s = float(h_cfg_a.get("side_scale", 1.25)) if harm_source == "original" else 1.0
+                h_gain_lin_a = float(10.0 ** (float(targets.get("harmony_gain_db", -8.0)) / 20.0))
+                hm = 0.5 * (hy_a[:, 0] + hy_a[:, 1]) * h_mid_s
+                hs = 0.5 * (hy_a[:, 0] - hy_a[:, 1]) * h_side_s
+                hy_eff = np.stack([hm + hs, hm - hs], axis=1) * h_gain_lin_a
+                vy_eff = vy_a * v_gain_lin
+                n_h = min(len(hy_eff), len(vy_eff))
+                win_h = max(1, int(vsr_a * 5.0))
+                hop_h = max(1, int(vsr_a * 2.5))
+                diffs_h: List[float] = []
+                if n_h >= win_h:
+                    for s0_h in range(0, n_h - win_h + 1, hop_h):
+                        hr = float(np.sqrt(np.mean(hy_eff[s0_h : s0_h + win_h] ** 2)))
+                        vr = float(np.sqrt(np.mean(vy_eff[s0_h : s0_h + win_h] ** 2)))
+                        if hr >= 0.005 and vr >= 0.008:
+                            diffs_h.append(_db(hr) - _db(vr))
+                elif n_h >= 512:
+                    hr = float(np.sqrt(np.mean(hy_eff[:n_h] ** 2)))
+                    vr = float(np.sqrt(np.mean(vy_eff[:n_h] ** 2)))
+                    if hr >= 0.005 and vr >= 0.008:
+                        diffs_h.append(_db(hr) - _db(vr))
+                if diffs_h:
+                    effective_orig_harmony_peak_to_vocal_db = round(float(np.percentile(diffs_h, 90)), 2)
+
+                # 判断是否跨音域/跨性别翻唱
+                hp_prof = profile.get("harmony_profile") or {}
+                cross_st = float(hp_prof.get("cross_register_semitones", 0.0) or 0.0)
+                if cross_st <= 0.0:
+                    pp_prof = profile.get("pitch_profile") or {}
+                    sp50 = float(pp_prof.get("src_p50_hz", 0.0) or 0.0)
+                    cp_prof = targets.get("character_profile") or profile.get("character_profile") or {}
+                    tp50 = float(
+                        ((cp_prof.get("acoustic_profile") or {}).get("measured_vocal_range") or {}).get("target_p50_hz", 0.0)
+                        or pp_prof.get("target_p50_hz", 0.0)
+                        or 0.0
+                    )
+                    if sp50 > 40.0 and tp50 > 40.0:
+                        cross_st = abs(12.0 * float(np.log2(tp50 / sp50)))
+                conv_c = targets.get("convert_cfg") or {}
+                oct_gap = abs(int(conv_c.get("pitch", 0)) - int(conv_c.get("inst_pitch", 0)))
+                is_cross_register_cover = bool(cross_st >= 4.5 or oct_gap >= 6)
+            except Exception:
+                pass
+
         cfg = params or {}
         min_psr_db = float(cfg.get("min_psr_db", 6.5))
         min_phase_full = float(cfg.get("min_phase_corr_full", 0.10))
         min_phase_low = float(cfg.get("min_phase_corr_low_150hz", 0.70))
+        max_orig_harm_db = float(
+            cfg.get("max_orig_harmony_cross_db", -15.0)
+            if is_cross_register_cover
+            else cfg.get("max_orig_harmony_same_db", -10.0)
+        )
         measured_psr_db = master_fp.get("psr_db") if master_fp.get("measured") else None
         phase_corr_full = master_fp.get("phase_corr_full") if master_fp.get("measured") else None
         phase_corr_low = master_fp.get("phase_corr_low_150hz") if master_fp.get("measured") else None
@@ -567,6 +642,29 @@ class MixReferenceAuditor(AuditorPlugin):
                     "spans": [],
                 }
             )
+        if (
+            effective_orig_harmony_peak_to_vocal_db is not None
+            and effective_orig_harmony_peak_to_vocal_db > max_orig_harm_db
+        ):
+            reg_tag = "跨性别/跨音域" if is_cross_register_cover else "同音域"
+            warnings.append(
+                f"检测到未转换原唱和声高电平泄漏（source='{harm_source}', {reg_tag}翻唱, "
+                f"局部有效和声/主唱={effective_orig_harmony_peak_to_vocal_db:+.2f} dB > 阈值 {max_orig_harm_db:+.1f} dB），"
+                f"听众将清晰听到原唱跟唱/幽灵声；请设 mix.harmony.source='none'（副歌可启用 vocal_stereo_doubler）或转成目标角色和声"
+            )
+            repair_hints.append(
+                {
+                    "param_path": "mix.harmony.source",
+                    "action": "set",
+                    "suggested_delta": "none",
+                    "bounds": ["none", "converted"],
+                    "reason": (
+                        f"原唱和声局部峰值达主唱 {effective_orig_harmony_peak_to_vocal_db:+.2f} dB "
+                        f"(>{max_orig_harm_db:+.1f} dB 红线)，彻底关闭原唱和声以消除原唱泄漏"
+                    ),
+                    "spans": [],
+                }
+            )
         if masking_300_5000_db is not None and masking_300_5000_db < -6.5:
             warnings.append(
                 f"300-5000Hz 中频人声相对伴奏过低 ({masking_300_5000_db:+.2f} dB < -6.5 dB)，人声存在被伴奏淹没风险"
@@ -605,5 +703,8 @@ class MixReferenceAuditor(AuditorPlugin):
                 "post_dsp_sibilance_crest_db": post_dsp_sib_crest_db,
                 "post_dsp_sibilance_delta_db": post_dsp_sib_delta_db,
                 "post_dsp_fatigue_2k_4k2_delta_db": post_dsp_fatigue_2k_4k2_delta_db,
+                "harmony_source": harm_source,
+                "effective_orig_harmony_peak_to_vocal_db": effective_orig_harmony_peak_to_vocal_db,
+                "is_cross_register_cover": is_cross_register_cover,
             },
         }

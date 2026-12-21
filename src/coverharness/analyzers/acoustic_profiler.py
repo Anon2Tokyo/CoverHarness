@@ -588,19 +588,40 @@ class AcousticProfilerAnalyzer(AnalyzerPlugin):
         # 4. 原唱干声 4 频段频谱轮廓
         spectral_profile = _band_energies_db(voc_m, sr)
 
-        # 5. 和声轨存在性与多声部复调转换风险检测 (M8.2)
+        # 5. 和声轨存在性、多声部复调复杂度与原唱泄漏风险检测 (M8.2 / M19)
         harmony_profile: Dict[str, Any] = {
             "present": False,
             "rms_db": -90.0,
             "convert_harmony_safe": False,
             "polyphony_score": 0.0,
+            "original_harmony_leak_risk": "low",
+            "recommended_harmony_source": "none",
         }
         if ctx.backing_vocals_wav.is_file():
             bg_y, bg_sr = sf.read(str(ctx.backing_vocals_wav), dtype="float32")
             bg_m = _to_mono(bg_y)
             bg_rms = float(np.sqrt(np.mean(bg_m ** 2)))
             present = bg_rms > 0.008
-            poly = analyze_harmony_polyphony(bg_m, bg_sr) if present else {}
+            char_meas_p50 = float(
+                ((character_profile or {}).get("acoustic_profile") or {})
+                .get("measured_vocal_range", {})
+                .get("target_p50_hz", 0.0)
+                or target_p50
+            )
+            voc_for_cmp = voc_m
+            if bg_sr != sr and present:
+                voc_for_cmp = librosa.resample(voc_m, orig_sr=sr, target_sr=bg_sr)
+            poly = (
+                analyze_harmony_polyphony(
+                    bg_m,
+                    bg_sr,
+                    vocal_mono=voc_for_cmp,
+                    src_f0_p50_hz=p50,
+                    target_f0_p50_hz=char_meas_p50,
+                )
+                if present
+                else {}
+            )
             harmony_profile = {
                 "present": present,
                 "rms_db": round(_db(bg_rms), 2),

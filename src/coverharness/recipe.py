@@ -272,6 +272,22 @@ def build_recipe_template(character: str, engine: str = "rvc_v2") -> Dict[str, A
                     },
                 },
                 {
+                    "node": "vocal_stereo_doubler",
+                    "enabled": False,
+                    "params": {
+                        "wet_level": 0.16,
+                        "delay_left_ms": 13.5,
+                        "delay_right_ms": 21.5,
+                        "mod_rate_hz": 0.38,
+                        "mod_depth_ms": 1.1,
+                        "hp_hz": 280.0,
+                        "lp_hz": 4800.0,
+                        "mid_keep": 0.10,
+                        "duck_enabled": True,
+                        "duck_depth_db": 2.5,
+                    },
+                },
+                {
                     "node": "stereo_delay_send",
                     "enabled": False,
                     "params": {

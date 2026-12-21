@@ -660,6 +660,11 @@ def cmd_mix(args: argparse.Namespace) -> None:
     all_passed = True
     all_warnings: List[str] = []
     all_hints: List[Dict[str, Any]] = []
+    effective_harm_source = (
+        harm_source
+        if harm_source in ("none", "converted", "original")
+        else ("converted" if harmony_wav is not None else ("none" if use_pure_inst else "embedded_in_inst"))
+    )
     for name in auditor_names:
         auditor = AUDITORS.create(name)
         rep = auditor.audit(
@@ -671,6 +676,14 @@ def cmd_mix(args: argparse.Namespace) -> None:
                 "dry_vocal_wav": state.get("dry_vocal_wav"),
                 "inst_wav": state.get("inst_wav"),
                 "carved_inst_wav": state.get("carved_inst_wav"),
+                "harmony_wav": state.get("harmony_wav")
+                if effective_harm_source != "embedded_in_inst"
+                else (ctx.backing_vocals_wav if ctx.backing_vocals_wav.is_file() else None),
+                "harmony_source": effective_harm_source,
+                "harmony_gain_db": float(balance_cfg.get("harmony_gain_db", -8.0))
+                if effective_harm_source != "embedded_in_inst"
+                else -2.5,
+                "harmony_cfg": harm_cfg if isinstance(harm_cfg, dict) else {},
                 "vocal_gain_db": float(balance_cfg.get("vocal_gain_db", 0.0)),
                 "inst_gain_db": float(balance_cfg.get("inst_gain_db", 0.0)),
                 "character_profile": mix_char_profile,
@@ -765,12 +778,23 @@ def cmd_audit(args: argparse.Namespace) -> None:
         all_passed = True
         all_warnings: List[str] = []
         conv_cfg_m = (recipe.get("convert") or {}) if recipe else {}
+        harm_cfg_m = (recipe.get("mix", {}).get("harmony") or {}) if recipe else {}
+        harm_src_m = str(harm_cfg_m.get("source", "auto")).lower()
+        harm_wav_m: Optional[Path] = None
+        if harm_src_m == "original" and ctx.backing_vocals_wav.is_file():
+            harm_wav_m = ctx.backing_vocals_wav
+        elif harm_src_m == "converted" and (ctx.job_dir / "converted_harmony.wav").is_file():
+            harm_wav_m = ctx.job_dir / "converted_harmony.wav"
         for name in mix_auditors:
             rep = AUDITORS.create(name).audit(
                 ctx,
                 {
                     "mix_path": mix_path,
                     "eval_wav": mix_path if mix_path.suffix.lower() in (".wav", ".flac") else None,
+                    "harmony_wav": harm_wav_m,
+                    "harmony_source": harm_src_m,
+                    "harmony_gain_db": float(harm_cfg_m.get("gain_db", balance_cfg.get("harmony_gain_db", -8.0))),
+                    "harmony_cfg": harm_cfg_m if isinstance(harm_cfg_m, dict) else {},
                     "vocal_gain_db": float(balance_cfg.get("vocal_gain_db", 0.0)),
                     "inst_gain_db": float(balance_cfg.get("inst_gain_db", 0.0)),
                     "character_profile": char_profile,

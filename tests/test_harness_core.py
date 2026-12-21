@@ -2060,6 +2060,107 @@ def test_m18_v42_universal_guardrails(tmp_path: Path):
             sys.path.remove(str(fake_seed_root))
 
 
+def test_m19_v43_harmony_leak_guard_and_doubler(tmp_path: Path):
+    from coverharness.analyzers.features import analyze_harmony_polyphony
+    from coverharness.env import resolve_ffmpeg
+
+    sr = 44100
+    dur = 6.0
+    t = np.linspace(0.0, dur, int(sr * dur), endpoint=False, dtype=np.float32)
+
+    # 1. analyze_harmony_polyphony：复调 + 强原唱叠唱 + 跨音域翻唱 -> 必须标高风险且推荐 source='none'
+    lead_m = (0.18 * np.sin(2.0 * np.pi * 240.0 * t)).astype(np.float32)
+    # 模拟多声部和弦叠唱（C4+E4+G4，能量与主唱持平）
+    bg_chord = (
+        0.11 * np.sin(2.0 * np.pi * 261.6 * t)
+        + 0.11 * np.sin(2.0 * np.pi * 329.6 * t)
+        + 0.11 * np.sin(2.0 * np.pi * 392.0 * t)
+    ).astype(np.float32)
+    hp_cross = analyze_harmony_polyphony(
+        bg_chord, sr, vocal_mono=lead_m, src_f0_p50_hz=220.0, target_f0_p50_hz=380.0
+    )
+    assert hp_cross["measured"] is True
+    assert hp_cross["convert_harmony_safe"] is False
+    assert hp_cross["original_harmony_leak_risk"] == "high"
+    assert hp_cross["recommended_harmony_source"] == "none"
+    assert hp_cross["harmony_peak_window_to_vocal_db"] > -3.0
+    assert hp_cross["cross_register_semitones"] >= 9.0
+
+    # 2. mix_reference_auditor 原唱和声泄漏硬门禁
+    ffmpeg_bin, ffprobe_bin = resolve_ffmpeg()
+    ctx = JobContext(job_dir=tmp_path, ffmpeg_bin=ffmpeg_bin, ffprobe_bin=ffprobe_bin)
+    mix_sig = np.stack([0.18 * np.sin(2.0 * np.pi * 440.0 * t)] * 2, axis=1).astype(np.float32)
+    voc_sig = np.stack([lead_m, lead_m], axis=1).astype(np.float32)
+    bg_sig = np.stack([bg_chord, bg_chord], axis=1).astype(np.float32)
+    mix_p = tmp_path / "m19_mix.wav"
+    voc_p = tmp_path / "m19_voc.wav"
+    bg_p = tmp_path / "m19_bg.wav"
+    sf.write(str(mix_p), mix_sig, sr, subtype="FLOAT")
+    sf.write(str(voc_p), voc_sig, sr, subtype="FLOAT")
+    sf.write(str(bg_p), bg_sig, sr, subtype="FLOAT")
+    (tmp_path / "song_profile.json").write_text(
+        json.dumps({"harmony_profile": hp_cross, "pitch_profile": {"src_p50_hz": 220.0, "target_p50_hz": 380.0}}),
+        encoding="utf-8",
+    )
+
+    aud = AUDITORS.create("mix_reference_auditor")
+    rep_leak = aud.audit(
+        ctx,
+        {
+            "mix_path": mix_p,
+            "eval_wav": mix_p,
+            "vocal_wav": voc_p,
+            "harmony_wav": bg_p,
+            "harmony_source": "original",
+            "harmony_gain_db": -2.0,
+            "harmony_cfg": {"mid_scale": 0.72, "side_scale": 1.30},
+            "vocal_gain_db": 0.0,
+        },
+        params={"target_lufs": -14.0, "target_tp": -1.0},
+    )
+    assert rep_leak["metrics"]["effective_orig_harmony_peak_to_vocal_db"] > -10.0
+    assert any("原唱和声高电平泄漏" in w for w in rep_leak["warnings"])
+    assert any(h.get("param_path") == "mix.harmony.source" and h.get("suggested_delta") == "none" for h in rep_leak["repair_hints"])
+
+    rep_clean = aud.audit(
+        ctx,
+        {
+            "mix_path": mix_p,
+            "eval_wav": mix_p,
+            "vocal_wav": voc_p,
+            "harmony_wav": None,
+            "harmony_source": "none",
+            "vocal_gain_db": 0.0,
+        },
+        params={"target_lufs": -14.0, "target_tp": -1.0},
+    )
+    assert rep_clean["metrics"]["effective_orig_harmony_peak_to_vocal_db"] is None
+    assert not any("原唱和声高电平泄漏" in w for w in rep_clean["warnings"])
+
+    # 3. vocal_stereo_doubler 通用立体声叠唱：注册可用、保留 dry_vocal_wav、显著增加 Side 宽度且保持单声道兼容
+    assert "vocal_stereo_doubler" in DSP_NODES.names()
+    tpl = build_recipe_template("nina", engine="seed_vc")
+    dbl_cfg = next(n for n in tpl["mix"]["vocal_chain"] if n["node"] == "vocal_stereo_doubler")
+    assert dbl_cfg["enabled"] is False
+
+    mono_voc = (0.20 * np.sin(2.0 * np.pi * 650.0 * t) + 0.12 * np.sin(2.0 * np.pi * 1300.0 * t)).astype(np.float32)
+    in_dbl = tmp_path / "m19_dbl_in.wav"
+    sf.write(str(in_dbl), np.stack([mono_voc, mono_voc], axis=1), sr, subtype="FLOAT")
+    res_dbl = DSP_NODES.create("vocal_stereo_doubler").process(
+        ctx,
+        {"vocal_wav": in_dbl, "_step_idx": 5},
+        {"wet_level": 0.22, "delay_left_ms": 13.5, "delay_right_ms": 21.5, "mid_keep": 0.08},
+    )
+    assert Path(res_dbl["dry_vocal_wav"]).resolve() == in_dbl.resolve(), "doubler 不得覆盖 dry_vocal_wav"
+    out_y, _ = sf.read(str(res_dbl["vocal_wav"]), dtype="float32")
+    side_rms = float(np.sqrt(np.mean((0.5 * (out_y[:, 0] - out_y[:, 1])) ** 2)))
+    mid_out_rms = float(np.sqrt(np.mean((0.5 * (out_y[:, 0] + out_y[:, 1])) ** 2)))
+    in_rms = float(np.sqrt(np.mean(mono_voc ** 2)))
+    assert side_rms > 0.012, f"立体声叠唱应显著增强 Side 宽度，实测 side_rms={side_rms:.5f}"
+    assert abs(20.0 * np.log10((mid_out_rms + 1e-9) / (in_rms + 1e-9))) < 0.8, "单声道合并电平漂移应 < 0.8 dB"
+
+
+
 
 
 

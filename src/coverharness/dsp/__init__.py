@@ -17,6 +17,7 @@ from .vocal_nodes import (
     UnvoicedConsonantClarityNode,
     VocalEqDynamicsNode,
     VocalRiderNode,
+    VocalStereoDoublerNode,
 )
 
 __all__ = [
@@ -29,6 +30,7 @@ __all__ = [
     "DynamicDeEsserNode",
     "VocalEqDynamicsNode",
     "TubeWarmthNode",
+    "VocalStereoDoublerNode",
     "StudioReverbSendNode",
     "StereoDelaySendNode",
     "InstPitchShiftNode",
