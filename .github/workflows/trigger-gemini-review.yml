@@ -1,0 +1,67 @@
+name: Trigger Gemini PR Review
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions: {}
+
+concurrency:
+  group: trigger-gemini-review-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  notify-gmail:
+    if: ${{ !github.event.pull_request.draft }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Send PR trigger email to Gmail
+        env:
+          GMAIL_ADDRESS: ${{ secrets.GMAIL_ADDRESS }}
+          GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
+          REPO_NAME: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          PR_ACTION: ${{ github.event.action }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+        run: |
+          python3 - << 'PY'
+          import os
+          import smtplib
+          import sys
+          from email.message import EmailMessage
+
+          gmail_addr = os.environ.get("GMAIL_ADDRESS", "").strip()
+          gmail_pass = os.environ.get("GMAIL_APP_PASSWORD", "").strip()
+
+          if not gmail_addr or not gmail_pass:
+              print("Skipping notification: GMAIL_ADDRESS or GMAIL_APP_PASSWORD secret is not set.")
+              sys.exit(0)
+
+          repo = os.environ["REPO_NAME"]
+          pr_num = os.environ["PR_NUMBER"]
+          pr_url = os.environ["PR_URL"]
+          pr_action = os.environ["PR_ACTION"]
+          head_sha = os.environ["PR_HEAD_SHA"]
+          author = os.environ["PR_AUTHOR"]
+
+          msg = EmailMessage()
+          msg["Subject"] = f"[trigger-review] {repo} PR #{pr_num}"
+          msg["From"] = gmail_addr
+          msg["To"] = gmail_addr
+          msg.set_content(
+              f"Repository: {repo}\n"
+              f"PR: #{pr_num}\n"
+              f"Action: {pr_action}\n"
+              f"Author: {author}\n"
+              f"Head SHA: {head_sha}\n"
+              f"URL: {pr_url}\n"
+          )
+
+          with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=20) as smtp:
+              smtp.login(gmail_addr, gmail_pass)
+              smtp.send_message(msg)
+
+          print(f"Sent review trigger email for {repo} PR #{pr_num} ({head_sha[:8]}).")
+          PY
