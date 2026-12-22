@@ -9,8 +9,10 @@ from .vocal_nodes import (
     BreathControllerNode,
     DynamicDeEsserNode,
     DynamicResonanceTamerNode,
+    HeteroDoubleTrackNode,
     ParallelVocalCrushNode,
     SourceSoftGateNode,
+    SourceVocalPreprocessNode,
     StereoDelaySendNode,
     StudioReverbSendNode,
     TubeWarmthNode,
@@ -18,6 +20,7 @@ from .vocal_nodes import (
     VocalEqDynamicsNode,
     VocalRiderNode,
     VocalStereoDoublerNode,
+    Vst3PluginChainNode,
 )
 
 __all__ = [
@@ -31,6 +34,9 @@ __all__ = [
     "VocalEqDynamicsNode",
     "TubeWarmthNode",
     "VocalStereoDoublerNode",
+    "HeteroDoubleTrackNode",
+    "Vst3PluginChainNode",
+    "SourceVocalPreprocessNode",
     "StudioReverbSendNode",
     "StereoDelaySendNode",
     "InstPitchShiftNode",

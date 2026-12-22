@@ -66,7 +66,8 @@ def _separate_drums_stem(ctx: JobContext, inst_wav: Path, drums_model: str = "ht
     import soundfile as sf
     from audio_separator.separator import Separator
 
-    from ..env import SEPARATOR_MODEL_DIR, free_cuda_cache
+    from ..schema.config import get_config
+    from ..utils.audio import free_cuda_cache
 
     drums_cache = ctx.job_dir / "inst_drums.wav"
     nodrums_cache = ctx.job_dir / "inst_no_drums.wav"
@@ -77,7 +78,7 @@ def _separate_drums_stem(ctx: JobContext, inst_wav: Path, drums_model: str = "ht
     tmp_dir.mkdir(parents=True, exist_ok=True)
     sep = Separator(
         output_dir=str(tmp_dir),
-        model_file_dir=str(SEPARATOR_MODEL_DIR),
+        model_file_dir=str(get_config().separator_model_dir),
         output_format="WAV",
         output_single_stem="Drums",
         normalization_threshold=1.0,
@@ -362,6 +363,19 @@ class TwoPassLoudnormNode(DspNodePlugin):
         target_tp = float(params.get("target_tp", -1.0))
         target_lra = float(params.get("target_lra", 14.0))
         export_flac = bool(params.get("export_flac", True))
+        lossless_master_48k24 = bool(params.get("lossless_master_48k24", False))
+        export_flac_sr_param = params.get("export_flac_sr")
+        export_flac_bit_depth = int(params.get("export_flac_bit_depth", 24))
+        if lossless_master_48k24:
+            flac_sr = int(export_flac_sr_param) if export_flac_sr_param is not None else 48000
+            flac_bits = 24
+        elif export_flac_sr_param is not None:
+            flac_sr = int(export_flac_sr_param)
+            flac_bits = export_flac_bit_depth
+        else:
+            flac_sr = 44100
+            flac_bits = export_flac_bit_depth
+        flac_sample_fmt = "s16" if flac_bits <= 16 else "s32"
         master_mode = str(params.get("mode", "linear_true_peak")).lower().strip()
         glue_enabled = bool(params.get("glue_comp_enabled", False))
         glue_prefix = ""
@@ -469,15 +483,15 @@ class TwoPassLoudnormNode(DspNodePlugin):
                     "-af",
                     ln_filter,
                     "-ar",
-                    "44100",
+                    str(flac_sr),
                     "-ac",
                     "2",
                     "-c:a",
                     "flac",
                     "-sample_fmt",
-                    "s32",
+                    flac_sample_fmt,
                     "-bits_per_raw_sample",
-                    "24",
+                    str(flac_bits),
                     str(output_flac),
                 ],
                 check=True,

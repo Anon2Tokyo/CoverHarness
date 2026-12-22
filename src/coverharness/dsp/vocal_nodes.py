@@ -1378,4 +1378,308 @@ class VocalStereoDoublerNode(DspNodePlugin):
         return {**inputs, "dry_vocal_wav": dry_ref, "vocal_wav": out_wav}
 
 
+@DSP_NODES.register("hetero_double_track")
+class HeteroDoubleTrackNode(DspNodePlugin):
+    """副歌异源双轨叠唱节点（Top-1 主唱居中，Top-2 极左极右微延迟 + 微音差 + 轻微带通叠入，严格保留 dry_vocal_wav）。"""
+
+    description = "副歌异源双轨叠唱 (Top-1 居中，Top-2 ±delay_ms / ±detune_cents / gain_db)"
+
+    @staticmethod
+    def _detune_fractional(sig, cents: float):
+        import numpy as np
+
+        if len(sig) == 0 or abs(cents) <= 1e-6:
+            return sig.astype(np.float32, copy=True)
+        ratio = float(2.0 ** (cents / 1200.0))
+        n = len(sig)
+        x = np.arange(n, dtype=np.float64)
+        query = x * ratio
+        return np.interp(query, x, sig.astype(np.float64), left=0.0, right=0.0).astype(np.float32)
+
+    @staticmethod
+    def _delay_samples(sig, delay_samp: int):
+        import numpy as np
+
+        if delay_samp <= 0 or len(sig) == 0:
+            return sig.astype(np.float32, copy=True)
+        out = np.zeros_like(sig, dtype=np.float32)
+        if delay_samp < len(sig):
+            out[delay_samp:] = sig[:-delay_samp]
+        return out
+
+    def process(self, ctx: JobContext, inputs: Dict[str, Any], params: Dict[str, Any]) -> Dict[str, Any]:
+        import numpy as np
+        import soundfile as sf
+        from scipy.signal import butter, sosfiltfilt
+
+        from ..utils.audio import resample_audio
+
+        in_wav = Path(inputs["vocal_wav"])
+        out_wav = ctx.job_dir / f"dsp_{inputs.get('_step_idx', 0):02d}_hetero_double.wav"
+        dry_ref = inputs.get("dry_vocal_wav") or in_wav
+
+        if not bool(params.get("enabled", True)):
+            shutil.copy2(in_wav, out_wav)
+            return {**inputs, "dry_vocal_wav": dry_ref, "vocal_wav": out_wav}
+
+        delay_ms = max(0.0, float(params.get("delay_ms", 12.0)))
+        detune_cents = float(params.get("detune_cents", 4.0))
+        gain_db = float(params.get("gain_db", -14.0))
+        hp_hz = max(20.0, float(params.get("hp_hz", 220.0)))
+        lp_hz = float(params.get("lp_hz", 6500.0))
+
+        lead_y, sr = sf.read(str(in_wav), dtype="float32")
+        if lead_y.ndim == 1:
+            lead_st = np.stack([lead_y, lead_y], axis=1)
+        elif lead_y.shape[1] >= 2:
+            lead_st = np.ascontiguousarray(lead_y[:, :2], dtype=np.float32)
+        else:
+            lead_st = np.repeat(lead_y[:, :1], 2, axis=1).astype(np.float32)
+
+        dbl_candidate = inputs.get("double_track_wav")
+        dbl_path = Path(dbl_candidate) if dbl_candidate else in_wav
+        used_hetero = False
+        if dbl_path.is_file() and dbl_path != in_wav:
+            dbl_y, dbl_sr = sf.read(str(dbl_path), dtype="float32")
+            used_hetero = True
+        else:
+            dbl_y, dbl_sr = lead_y, sr
+
+        dbl_mono = dbl_y.mean(axis=1).astype(np.float32) if dbl_y.ndim > 1 else dbl_y.astype(np.float32)
+        if dbl_sr != sr:
+            dbl_mono = resample_audio(dbl_mono, int(dbl_sr), int(sr))
+
+        n = lead_st.shape[0]
+        if len(dbl_mono) > n:
+            dbl_mono = dbl_mono[:n]
+        elif len(dbl_mono) < n:
+            dbl_mono = np.pad(dbl_mono, (0, n - len(dbl_mono))).astype(np.float32)
+
+        # 对叠唱声道做轻度零相位带通滤波，避开低频浑浊与刺耳齿音双影
+        nyq = sr * 0.5
+        bp = dbl_mono
+        if n >= 32 and nyq > hp_hz * 1.2:
+            hi_eff = min(lp_hz, nyq * 0.92)
+            lo_eff = min(hp_hz, hi_eff * 0.5)
+            if lo_eff > 10.0 and hi_eff > lo_eff + 50.0:
+                sos_bp = butter(2, [lo_eff / nyq, hi_eff / nyq], btype="band", output="sos")
+                padlen = min(n - 1, 3 * (2 * len(sos_bp) + 1))
+                bp = sosfiltfilt(sos_bp, dbl_mono.astype(np.float64), padlen=padlen).astype(np.float32)
+
+        # 左耳 +detune / delay_ms，右耳 -detune / delay_ms * 1.5（非对称展宽提高 Side 宽度且保持单声道兼容）
+        d_left = max(0, int(round(sr * delay_ms / 1000.0)))
+        d_right = max(0, int(round(sr * (delay_ms * 1.5) / 1000.0)))
+        wet_l = self._delay_samples(self._detune_fractional(bp, +detune_cents), d_left)
+        wet_r = self._delay_samples(self._detune_fractional(bp, -detune_cents), d_right)
+
+        gain_lin = float(10.0 ** (gain_db / 20.0))
+        out = lead_st.copy()
+        out[:, 0] = out[:, 0] + wet_l * gain_lin
+        out[:, 1] = out[:, 1] + wet_r * gain_lin
+
+        sf.write(str(out_wav), out.astype(np.float32), sr, subtype="FLOAT")
+        src_tag = "hetero" if used_hetero else "self_fallback"
+        print(
+            f"[*] [DSP: hetero_double_track] src={src_tag} | delay={delay_ms:.1f}/{delay_ms * 1.5:.1f}ms | "
+            f"detune=±{detune_cents:.1f}c | gain={gain_db:+.1f}dB | {hp_hz:.0f}-{lp_hz:.0f}Hz"
+        )
+        return {**inputs, "dry_vocal_wav": dry_ref, "vocal_wav": out_wav}
+
+
+@DSP_NODES.register("vst3_plugin_chain")
+class Vst3PluginChainNode(DspNodePlugin):
+    """本地 VST3 插件链挂载节点（延迟导入 pedalboard.load_plugin，支持 _plugin_loader Mock 与缺失优雅跳过）。"""
+
+    description = "本地 .vst3 插件链 (lazy pedalboard.load_plugin / _plugin_loader Mock / float32 无削波)"
+
+    def process(self, ctx: JobContext, inputs: Dict[str, Any], params: Dict[str, Any]) -> Dict[str, Any]:
+        import numpy as np
+        import soundfile as sf
+
+        in_wav = Path(inputs["vocal_wav"])
+        out_wav = ctx.job_dir / f"dsp_{inputs.get('_step_idx', 0):02d}_vst3_chain.wav"
+        dry_ref = inputs.get("dry_vocal_wav") or in_wav
+
+        plugin_paths = [str(p) for p in (params.get("plugin_paths") or []) if str(p).strip()]
+        plugin_params: Dict[str, Dict[str, Any]] = dict(params.get("plugin_params") or {})
+        mock_loader = params.get("_plugin_loader")
+
+        warnings = []
+        if not plugin_paths:
+            warnings.append("vst3_plugin_chain skipped: plugin_paths is empty")
+            shutil.copy2(in_wav, out_wav)
+            print(f"[!] [DSP: vst3_plugin_chain] {warnings[-1]}")
+            return {
+                **inputs,
+                "dry_vocal_wav": dry_ref,
+                "vocal_wav": out_wav,
+                "vst3_skipped": True,
+                "vst3_applied": [],
+                "vst3_warnings": warnings,
+            }
+
+        valid_paths = []
+        for raw_p in plugin_paths:
+            if mock_loader is not None or Path(raw_p).exists():
+                valid_paths.append(raw_p)
+            else:
+                warnings.append(f"VST3 plugin not found, skipped: {raw_p}")
+
+        if not valid_paths:
+            shutil.copy2(in_wav, out_wav)
+            print(f"[!] [DSP: vst3_plugin_chain] 无可用插件，透传跳过 ({len(warnings)} missing)")
+            return {
+                **inputs,
+                "dry_vocal_wav": dry_ref,
+                "vocal_wav": out_wav,
+                "vst3_skipped": True,
+                "vst3_applied": [],
+                "vst3_warnings": warnings,
+            }
+
+        if mock_loader is not None:
+            loader = mock_loader
+        else:
+            from pedalboard import load_plugin
+
+            loader = load_plugin
+
+        audio, sr = sf.read(str(in_wav), dtype="float32")
+        if audio.ndim == 1:
+            ch_first = np.ascontiguousarray(audio[None, :], dtype=np.float32)
+            was_mono = True
+        else:
+            ch_first = np.ascontiguousarray(audio.T, dtype=np.float32)
+            was_mono = False
+
+        applied = []
+        for raw_p in valid_paths:
+            plugin = loader(raw_p)
+            p_obj = Path(raw_p)
+            cfg = plugin_params.get(raw_p) or plugin_params.get(p_obj.name) or plugin_params.get(p_obj.stem) or {}
+            for k, v in cfg.items():
+                setattr(plugin, k, v)
+            processed = plugin(ch_first, sr)
+            ch_first = np.ascontiguousarray(np.asarray(processed, dtype=np.float32), dtype=np.float32)
+            applied.append(raw_p)
+
+        out_arr = ch_first[0] if (was_mono and ch_first.shape[0] == 1) else ch_first.T
+        sf.write(str(out_wav), out_arr.astype(np.float32), sr, subtype="FLOAT")
+        print(f"[*] [DSP: vst3_plugin_chain] applied={len(applied)} | warnings={len(warnings)}")
+        return {
+            **inputs,
+            "dry_vocal_wav": dry_ref,
+            "vocal_wav": out_wav,
+            "vst3_skipped": False,
+            "vst3_applied": applied,
+            "vst3_warnings": warnings,
+        }
+
+
+@DSP_NODES.register("source_vocal_preprocess")
+class SourceVocalPreprocessNode(DspNodePlugin):
+    """Stage 2 原唱干声 44.1kHz float32 直通预处理节点（低切 + 可选共振峰补偿 + 6kHz+ 清辅音包络 sidecar）。"""
+
+    description = "Stage 2 44.1kHz 直通预处理 (80Hz 零相位高通 + 可选 Parselmouth 共振峰补偿 + 6kHz+ 辅音包络)"
+
+    def process(self, ctx: JobContext, inputs: Dict[str, Any], params: Dict[str, Any]) -> Dict[str, Any]:
+        import numpy as np
+        import soundfile as sf
+        from scipy.signal import butter, sosfiltfilt
+
+        from ..utils.audio import resample_audio
+
+        in_wav = Path(inputs["vocal_wav"])
+        out_wav = ctx.job_dir / f"dsp_{inputs.get('_step_idx', 0):02d}_source_preprocess.wav"
+        env_path = ctx.job_dir / "consonant_envelope_6k.npz"
+
+        hpf_hz = max(0.0, float(params.get("hpf_hz", 80.0)))
+        formant_shift_ratio = float(params.get("formant_shift_ratio", 1.0))
+        consonant_hp_hz = max(1000.0, float(params.get("consonant_hp_hz", 6000.0)))
+        parselmouth_fn = params.get("_parselmouth_fn")
+
+        audio, sr = sf.read(str(in_wav), dtype="float32")
+        target_sr = 44100
+        if sr != target_sr:
+            audio = resample_audio(audio, int(sr), target_sr)
+            sr = target_sr
+
+        work = np.asarray(audio, dtype=np.float32)
+        n_samples = work.shape[0]
+        nyq = sr * 0.5
+
+        # 1. 零相位高通低切（去除男声浑浊低频与直流偏移）
+        if hpf_hz > 1.0 and n_samples >= 32 and hpf_hz < nyq * 0.8:
+            sos_hp = butter(4, hpf_hz / nyq, btype="high", output="sos")
+            padlen = min(n_samples - 1, 3 * (2 * len(sos_hp) + 1))
+            work = sosfiltfilt(sos_hp, work.astype(np.float64), axis=0, padlen=padlen).astype(np.float32)
+
+        # 2. 可选 Parselmouth 共振峰补偿
+        if abs(formant_shift_ratio - 1.0) > 1e-3 and n_samples > 0:
+            if parselmouth_fn is not None:
+                work = np.asarray(parselmouth_fn(work, sr, formant_shift_ratio), dtype=np.float32)
+            else:
+                try:
+                    import parselmouth  # type: ignore[import-not-found]
+                    from parselmouth.praat import call  # type: ignore[import-not-found]
+
+                    mono_pm = work.mean(axis=1) if work.ndim > 1 else work
+                    snd = parselmouth.Sound(mono_pm.astype(np.float64), sampling_frequency=float(sr))
+                    shifted_snd = call(
+                        snd,
+                        "Change gender",
+                        75.0,
+                        600.0,
+                        float(formant_shift_ratio),
+                        0.0,
+                        1.0,
+                        1.0,
+                    )
+                    shifted_arr = np.asarray(shifted_snd.values[0], dtype=np.float32)
+                    if len(shifted_arr) > n_samples:
+                        shifted_arr = shifted_arr[:n_samples]
+                    elif len(shifted_arr) < n_samples:
+                        shifted_arr = np.pad(shifted_arr, (0, n_samples - len(shifted_arr))).astype(np.float32)
+                    if work.ndim == 2:
+                        work = np.repeat(shifted_arr[:, None], work.shape[1], axis=1).astype(np.float32)
+                    else:
+                        work = shifted_arr
+                except Exception as exc:
+                    print(f"[!] [DSP: source_vocal_preprocess] parselmouth 不可用或执行失败 ({exc})，跳过共振峰补偿")
+
+        # 3. 提取并保存 6kHz+ 清辅音瞬态 RMS 包络 sidecar
+        mono_env = work.mean(axis=1) if work.ndim > 1 else work
+        hop = max(1, int(round(sr * 0.01)))
+        if len(mono_env) >= 32 and consonant_hp_hz < nyq * 0.95:
+            sos_c = butter(2, consonant_hp_hz / nyq, btype="high", output="sos")
+            padlen_c = min(len(mono_env) - 1, 3 * (2 * len(sos_c) + 1))
+            hf_sig = sosfiltfilt(sos_c, mono_env.astype(np.float64), padlen=padlen_c).astype(np.float32)
+        else:
+            hf_sig = np.zeros_like(mono_env, dtype=np.float32)
+
+        n_frames = max(1, len(hf_sig) // hop)
+        if len(hf_sig) >= hop:
+            blocks = hf_sig[: n_frames * hop].reshape(n_frames, hop)
+            env_rms = np.sqrt(np.mean(blocks ** 2, axis=1) + 1e-12).astype(np.float32)
+        else:
+            env_rms = np.array([float(np.sqrt(np.mean(hf_sig ** 2) + 1e-12))], dtype=np.float32)
+        times_sec = ((np.arange(len(env_rms), dtype=np.float32) + 0.5) * (hop / float(sr))).astype(np.float32)
+
+        np.savez_compressed(
+            str(env_path),
+            envelope_rms=env_rms,
+            times_sec=times_sec,
+            sample_rate=np.int32(sr),
+            hop_samples=np.int32(hop),
+            hp_hz=np.float32(consonant_hp_hz),
+        )
+
+        sf.write(str(out_wav), work.astype(np.float32), sr, subtype="FLOAT")
+        print(
+            f"[*] [DSP: source_vocal_preprocess] sr={sr}Hz | hpf={hpf_hz:.1f}Hz | "
+            f"formant={formant_shift_ratio:.3f} | env={env_path.name} ({len(env_rms)} frames)"
+        )
+        return {**inputs, "vocal_wav": out_wav, "consonant_envelope_path": env_path}
+
+
 
