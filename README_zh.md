@@ -1,73 +1,126 @@
-# CoverHarness
+# CoverHarness v2.0
 
-**AI Agent 原生、全链路可插拔的 AI 翻唱工程化 Harness 框架。**
+**零手动调参、AI Agent 原生、全链路可插拔的 AI 翻唱流水线。**
 
-[English](README.md) | [中文](README_zh.md)
+[English](README.md) | [中文](README_zh.md) | [架构设计 v2.0](ARCHITECTURE_V2.md) | [插件开发指南](docs/plugin_development.md)
 
-CoverHarness 旨在取代传统“黑盒默认参数”的一键 AI 翻唱脚本，将人声分离、全维度声学体检（`song_profile.json`）、声明式配方（`recipe.json`）、跨引擎分段转换（`rvc_v2` / `seed_vc` / `hybrid_router`）、分段 DSP 混音与自动质检门禁封装成 **AI Agent 可直接读取、推理、调参并闭环验收** 的标准化工作流。
-
----
-
-## 核心特性
-
-- **彻底告别黑盒预设**：所有升降调、共振峰偏移、检索率、电子管饱和度、EQ、混响湿声、侧链压缩参数均由 AI Agent 读取 `song_profile.json` 和角色档案后显式写入 `recipe.json`。
-- **5 大可插拔插件注册表**：`SEPARATORS`、`ANALYZERS`、`CONVERTERS`、`DSP_NODES`、`AUDITORS` 全部采用 `@register` 装饰器注册，新增引擎或效果器零侵入主干代码。
-- **分段感知转换与混音**：
-  - 自动切分歌曲的 `sparse`（稀疏钢琴/吉他开头与主歌）和 `dense`（全乐队副歌）段落。
-  - `rvc_v2` 支持局部切片推理（±1.5s 缓冲区）与共振峰微调；`hybrid_router` 支持同一首歌内跨引擎调度（如稀疏段用 RVC、副歌段用 Seed-VC）。
-  - 内置 `tube_warmth` 电子管偶次谐波润色节点与 `mix.section_overrides` 分段混音（段落交界 1.5s 余弦平滑交叉淡化）。
-- **自动化双阶段质检门禁**：
-  - **干声三重合验**：`vocal_artifact_auditor`（高频刺耳度与静音漏声）、`vocal_roughness_auditor`（1–5kHz 声码器干涩平坦度比值）、`speaker_similarity_auditor`（CAMPPlus 全曲及 `sparse`/`dense` 分段声纹像度）。
-  - **成品母带验收**：`mix_reference_auditor`（LUFS、真峰值 dBTP、动态范围 LRA、稀疏段与副歌相对原唱动态差），不通过时 Agent 只需微调 `recipe.json` 重跑约 35 秒 `mix`。
-- **Agent-Native 一等公民资产**：内置 `AGENTS.md` 与 `skills/coverharness/SKILL.md`，可直接接入 Claude Code、Cursor、Codex、Gemini 等 Coding Agent。
+CoverHarness v2.0 将 AI 翻唱重构为围绕 `workspace/<job_id>/manifest.json`（`SongManifest`）运转的**全自动乐句级状态机**。它不再依赖黑盒默认预设或破坏性修音，而是按换气谷值与过零点精切乐句，跨引擎多 Seed 批量抽卡，通过 **6 项客观硬排雷门禁**自动过滤坏句并单句自愈，最后经由**独立上下文盲听 Subagent 文件握手**（兼容 Antigravity、Claude Code 或离线 `noop` 模式）择优母带交付。
 
 ---
 
-## 快速开始
+## v2.0 核心升级
+
+- **7 大可插拔注册表（`@register` + `entry_points`）**：`RUNTIME_BACKENDS`、`SEPARATORS`、`ANALYZERS`、`CONVERTERS`、`DSP_NODES`、`AUDITORS`、`JUDGES` 全部通过 `importlib.metadata` 自动发现，且保证 **零 import 副作用**（导入与 `--help` 不建目录、不改环境变量、不加载重型 ML 库）。
+- **乐句级状态机（`manifest.json`）**：由 `CoverHarnessOrchestrator` 驱动，内置 SHA256 内容寻址缓存（`ContentAddressableCache` 0 秒命中）、`AttemptLedgerManager`（坏句自动单句重修最多 3 轮，连续劣化自动回滚）以及可断点续跑的 `awaiting_subagent_handoff` 优雅暂停机制。
+- **本地 + 云端混合算力编排**：支持纯本地单卡 8GB 跑通全流程（`profiles/profile_lite.toml`），也支持通过真实 Colab 0.8.0 CLI（强制自动停机 + 本地回退）或 SSH 将炼丹、多模型分轨与多 Seed 抽卡卸载至 Colab A100/L4，本地仅保留编排、单句快速修复与 VST3 母带混音（`profiles/profile_pro.toml`）。
+- **6 项客观硬排雷门禁（毒化指标全面降级）**：仅客观硬伤可拦截 `passed`（`separation_auditor`、`pitch_f0_auditor`、`speaker_similarity_auditor` [首选 `ERes2NetV2-192`，自动回退 `CAMPPlus`]、`vocal_roughness_auditor`、`vocal_artifact_auditor`、`mix_reference_auditor`）。易引发 Goodhart 失真的主观代理指标（`audiobox_mix_auditor`、`singmos_auditor`、`utmos22_auditor`）已统一降级至 `auditors/legacy_info_only.py`，仅写日志不拦截。
+- **反作弊盲听 Subagent 文件握手**：`subagent_handoff` 仅将通过硬排雷的候选脱敏打乱为 `track_A/B/C`，谜底保存在盲听目录之外，输出不含引擎/Seed/谜底的 `handoff_request.json`，等待独立 Subagent 试听并写入 `verdict.json` 后无缝续跑进入母带导出。
+- **全链路高规格音频总线**：内部统一 **44.1 kHz float32** 处理，支持句间余弦交叉淡化、跨引擎 LTAS 频谱对齐、副歌异源双轨叠唱（`hetero_double_track`）、本地 `.vst3` 插件链与两遍线性响度母带，最终交付 **48 kHz / 24-bit 无损 FLAC**。
+
+---
+
+## 6 阶段全自动闭环
+
+```text
+Stage 0: `coverharness train`     ──► 自动洗干声 / clean KLM 5.0→4.9 炸炉自动回退 / belt YingMusic 微调 / 最优 epoch 评选
+Stage 1: `coverharness prep`      ──► 四轨分离 + Qwen3 歌词对齐 / Silero VAD 换气谷值过零点精切 ──► manifest.json
+Stage 2: `coverharness guide`     ──► 44.1 kHz float32 源声直通预处理（日语硬跳过 SoulX-Singer 防中式腔）
+Stage 3: `coverharness convert`   ──► 语种/张力智能路由（phrase_router）+ 多 Seed 批量抽卡 + SHA256 缓存秒跳
+Stage 4: `coverharness audit`     ──► 6 项客观硬排雷门禁 + 单句自动自愈与劣化回滚
+         `coverharness judge`     ──► 盲听 A/B/C Subagent 文件握手（或 api_audio / noop 裁判）
+Stage 5: `coverharness mix`       ──► 余弦交叉淡化 + LTAS 对齐 + 副歌异源双轨 + DSP/VST3 + 48k/24-bit FLAC 母带
+```
+
+也可以直接一条命令运行可断点续跑的全流程状态机：
+
+```bash
+coverharness --profile profiles/profile_lite.toml run \
+  --source "path/to/song.flac" \
+  --character example_vocalist \
+  --job-dir workspace/my_song
+```
+
+---
+
+## 快速开始：Lite 与 Pro 档位
 
 ### 1. 安装
 
 ```bash
 git clone https://github.com/Anon2Tokyo/CoverHarness.git
 cd CoverHarness
-pip install -e ".[sep,dev]"
+pip install -e ".[dev]"
+```
+
+验证全部 7 大插件注册表与零副作用发现机制：
+
+```bash
 coverharness list-plugins
 ```
 
-### 2. 配置后端路径（`coverharness.toml`）
+### 方案 A：Lite 档位（单张本地 8 GB 显卡，零云端 / 零 API）
 
-复制 `examples/coverharness.example.toml` 为当前目录下的 `coverharness.toml`（或使用 `COVERHARNESS_*` 环境变量），配置：
-- `ffmpeg` / `ffprobe`（留空则自动从系统 `PATH` 检测）
-- `applio_dir`（本地 Applio / RVC v2 目录）
-- `seed_vc_dir`（本地 Seed-VC 目录及可选 CAMPPlus 声纹权重）
-
-按 `examples/character_metadata.example.json` 格式在 `models/<角色名>/` 下放置你的模型与参考干声。
-
-### 3. 分阶段执行
+使用 `profiles/profile_lite.toml`（全链路 `local_4060`，`judge.mode = "noop"`，高音爆发轨回退 `seed_vc`）：
 
 ```bash
-# 1. 四轨人声分离
-coverharness prep --source "path/to/song.flac"
+coverharness --profile profiles/profile_lite.toml run \
+  --source "path/to/song.flac" \
+  --character example_vocalist \
+  --job-dir workspace/my_song \
+  --lang zh
+```
 
-# 2. 全维度声学体检
-coverharness analyze --job-dir workspace/<job_id> --character example_vocalist
+### 方案 B：Pro 档位（本地 RTX 4060 + Colab L4/A100 + 独立盲听 Subagent）
 
-# 3. 生成初始 recipe.json（交由 AI Agent 结合 song_profile.json 精细化调参）
-coverharness init-recipe --character example_vocalist --engine rvc_v2 --job-dir workspace/<job_id>
+使用 `profiles/profile_pro.toml`（`colab_a100` 负责炼丹与分轨，`colab_l4` 负责 6–10 Seed 批量抽卡，`local_4060` 负责单句快修与 VST3 混音，`subagent_handoff` 负责盲听选轨）：
 
-# 4. 音色转换 + 干声三重合验
-coverharness convert --job-dir workspace/<job_id> --recipe workspace/<job_id>/recipe.json
+```bash
+# 1. 启动流水线（打包盲听切片后会优雅暂停并返回 awaiting_subagent_handoff）
+coverharness --profile profiles/profile_pro.toml run \
+  --source "path/to/song.flac" \
+  --character example_vocalist \
+  --job-dir workspace/my_song \
+  --seeds 6
 
-# 5. 分段声明式混音 + 母带成品验收
-coverharness mix --job-dir workspace/<job_id> --recipe workspace/<job_id>/recipe.json
+# 2. 由独立零上下文多模态 Subagent 试听盲听目录中的匿名音频并写出 verdict.json
+# 3. 原样重跑同一条命令，自动提交判决并完成 48kHz/24-bit FLAC 母带导出
+coverharness --profile profiles/profile_pro.toml run \
+  --job-dir workspace/my_song
+```
+
+### 兼容旧版 `recipe.json` 精调工作流
+
+既有 `recipe.json` 手动/Agent 声明式调参工作流继续完全兼容：
+
+```bash
+coverharness prep --source "path/to/song.flac" --job-dir workspace/my_song
+coverharness analyze --job-dir workspace/my_song --character example_vocalist
+coverharness init-recipe --character example_vocalist --engine rvc_applio --job-dir workspace/my_song
+coverharness convert --job-dir workspace/my_song --recipe workspace/my_song/recipe.json
+coverharness mix --job-dir workspace/my_song --recipe workspace/my_song/recipe.json
 ```
 
 ---
 
-## 单元测试（纯 CPU，无需 GPU 与模型）
+## 全局配置参数
+
+- `--config PATH`：显式指定 `coverharness.toml` 路径
+- `--profile PATH`：显式指定 `profiles/profile_lite.toml` 或 `profiles/profile_pro.toml`
+
+配置合并优先级：`模型默认值 < --profile < --config / coverharness.toml < COVERHARNESS_* 环境变量`。仅在子命令实际执行时才应用运行时环境，`import coverharness` 或 `--help` 零副作用。
+
+---
+
+## 插件扩展开发
+
+全部 7 大插件抽象基类（ABC）契约及外部包 `importlib.metadata` `entry_points` 注册方式详见 [插件开发指南](docs/plugin_development.md)。
+
+---
+
+## 单元测试（纯 CPU，无需 GPU / 模型权重 / API Key）
 
 ```bash
-pytest
+pytest -q
 ```
 
 ---
