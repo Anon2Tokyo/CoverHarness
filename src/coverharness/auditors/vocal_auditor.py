@@ -34,6 +34,7 @@ class VocalArtifactAuditor(AuditorPlugin):
         max_harsh_delta = float(cfg.get("max_harsh_delta_db", 2.5))
         max_fatigue_delta = float(cfg.get("max_fatigue_2k_4k2_delta_db", 3.0))
         max_sil_rms_db = float(cfg.get("max_silence_rms_db", -46.0))
+        max_sib_crest_db = float(cfg.get("max_sibilance_crest_db", -4.0))
         max_sib_delta = float(cfg.get("max_sibilance_delta_db", 3.5))
 
         conv_y, csr = sf.read(str(conv_path), dtype="float32")
@@ -167,54 +168,29 @@ class VocalArtifactAuditor(AuditorPlugin):
         conv_sib_crest, conv_sib_peak_hz = _sibilance_metrics(conv_m, csr)
         sib_delta_db = round(conv_sib_crest - src_sib_crest, 2) if src_sib_crest > -80.0 else 0.0
 
-        engine = str(targets.get("engine") or (targets.get("convert_cfg") or {}).get("engine") or "").lower()
-        is_seedvc = engine == "seed_vc"
         warnings: List[str] = []
         repair_hints: List[Dict[str, Any]] = []
+        info_only_notes: List[str] = []
+
+        # 对比原唱频段差值全部降级为 info_only_notes（防止跨性别/女声自然更亮被误杀）
         if harsh_delta > max_harsh_delta:
-            warnings.append(
-                f"干声 2.5-6.5kHz 存在感/刺耳区偏高 {harsh_delta:+.2f} dB (阈值 <= {max_harsh_delta:+.1f} dB)，"
-                + ("建议在 mix.vocal_eq_dynamics 中削减 presence_db 或微降 cfg_rate" if is_seedvc else "建议在 mix.vocal_eq_dynamics 中削减 presence_db 或降低 RVC index_rate")
-            )
-            repair_hints.append(
-                {
-                    "param_path": "mix.vocal_chain[vocal_eq_dynamics].presence_db",
-                    "action": "decrease",
-                    "suggested_delta": round(max(-3.0, -(harsh_delta - max_harsh_delta + 0.8)), 2),
-                    "bounds": [-4.0, 2.0],
-                    "reason": f"2.5-6.5kHz 刺耳偏移 {harsh_delta:+.2f} dB > {max_harsh_delta:+.1f} dB",
-                    "spans": [],
-                }
+            info_only_notes.append(
+                f"[info_only] 干声 2.5-6.5kHz 相对原唱偏移 {harsh_delta:+.2f} dB (参考值 <= {max_harsh_delta:+.1f} dB，已降级不拦截)"
             )
         if fatigue_2k_4k2_delta > max_fatigue_delta:
-            warnings.append(
-                f"干声 2.0-4.2kHz 听觉疲劳窄带偏高 {fatigue_2k_4k2_delta:+.2f} dB (阈值 <= {max_fatigue_delta:+.1f} dB)，"
-                + ("存在高音尖刺/塑料感风险，建议降低 cfg_rate (<=0.68) 并在 3.2-3.8kHz 适度衰减" if is_seedvc else "存在中高频刺耳疲劳风险，建议在 3.2-3.8kHz 衰减 presence_db")
-            )
-            repair_hints.append(
-                {
-                    "param_path": "mix.vocal_chain[vocal_eq_dynamics].presence_db",
-                    "action": "decrease",
-                    "suggested_delta": round(max(-2.5, -(fatigue_2k_4k2_delta - max_fatigue_delta + 0.8)), 2),
-                    "bounds": [-4.0, 1.0],
-                    "reason": f"2.0-4.2kHz 窄带听觉疲劳尖峰偏移 {fatigue_2k_4k2_delta:+.2f} dB",
-                    "spans": [],
-                }
+            info_only_notes.append(
+                f"[info_only] 干声 2.0-4.2kHz 窄带相对原唱偏移 {fatigue_2k_4k2_delta:+.2f} dB (参考值 <= {max_fatigue_delta:+.1f} dB，已降级不拦截)"
             )
         if warmth_delta < -3.0:
-            warnings.append(
-                f"干声 150-350Hz 中低频暖度偏薄 {warmth_delta:+.2f} dB，建议在 mix 中适当提升 warm_db (+1.0~+2.5 dB)"
+            info_only_notes.append(
+                f"[info_only] 干声 150-350Hz 中低频相对原唱偏移 {warmth_delta:+.2f} dB（已降级不拦截）"
             )
-            repair_hints.append(
-                {
-                    "param_path": "mix.vocal_chain[vocal_eq_dynamics].warm_db",
-                    "action": "increase",
-                    "suggested_delta": round(min(2.5, abs(warmth_delta) * 0.45), 2),
-                    "bounds": [-2.0, 3.5],
-                    "reason": f"150-350Hz 暖度偏薄 {warmth_delta:+.2f} dB",
-                    "spans": [],
-                }
+        if sib_delta_db > max_sib_delta:
+            info_only_notes.append(
+                f"[info_only] 干声 6-9kHz 齿音相对原唱差值 {sib_delta_db:+.2f} dB (参考值 <= {max_sib_delta:+.1f} dB，已降级不拦截)"
             )
+
+        # 仅保留 2 项绝对硬排雷门禁置 passed = False
         if sil_leak_rms_db > max_sil_rms_db:
             warnings.append(
                 f"原唱静音段残留杂音/拖音 RMS={sil_leak_rms_db:.1f} dBFS (阈值 <= {max_sil_rms_db:.1f} dBFS)，"
@@ -230,9 +206,9 @@ class VocalArtifactAuditor(AuditorPlugin):
                     "spans": [],
                 }
             )
-        if sib_delta_db > max_sib_delta:
+        if conv_sib_crest > max_sib_crest_db:
             warnings.append(
-                f"干声 6-9kHz 齿音瞬态尖峰偏高 {sib_delta_db:+.2f} dB (主峰约 {conv_sib_peak_hz:.0f} Hz)，"
+                f"干声 6-9kHz 绝对齿音瞬态峰值过高 ({conv_sib_crest:+.2f} dB > {max_sib_crest_db:+.1f} dB，主峰约 {conv_sib_peak_hz:.0f} Hz)，"
                 f"建议启用 dynamic_deesser (center_hz='auto', max_reduction_db=-4.0)"
             )
             repair_hints.append(
@@ -241,7 +217,7 @@ class VocalArtifactAuditor(AuditorPlugin):
                     "action": "set",
                     "suggested_delta": round(conv_sib_peak_hz, 0),
                     "bounds": [5800.0, 9200.0],
-                    "reason": f"6-9kHz 齿音尖峰偏高 {sib_delta_db:+.2f} dB，锁定主峰 {conv_sib_peak_hz:.0f} Hz 启用 dynamic_deesser",
+                    "reason": f"6-9kHz 绝对齿音峰值 {conv_sib_crest:+.2f} dB > {max_sib_crest_db:+.1f} dB，锁定主峰 {conv_sib_peak_hz:.0f} Hz 启用 dynamic_deesser",
                     "spans": [],
                 }
             )
@@ -251,6 +227,7 @@ class VocalArtifactAuditor(AuditorPlugin):
             "passed": passed,
             "warnings": warnings,
             "repair_hints": repair_hints,
+            "info_only_notes": info_only_notes,
             "metrics": {
                 "harsh_2500_6500_delta_db": harsh_delta,
                 "fatigue_2k_4k2_delta_db": fatigue_2k_4k2_delta,

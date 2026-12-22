@@ -1,20 +1,25 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-coverharness/auditors/similarity_auditor.py - CAMPPlus speaker similarity auditor plugin.
-Evaluates overall and per-section (sparse/dense) cosine similarity against target voice reference audio.
+coverharness/auditors/similarity_auditor.py - ERes2NetV2 (首选) / CAMPPlus (回退) 声纹相似度审计插件
+
+支持：
+  - backend="auto" / "eres2netv2": 优先尝试 lazy 加载 ERes2NetV2，缺失依赖或权重时无缝回退 CAMPPlus
+  - backend="campplus": 强制使用 CAMPPlus
+  - _embed_fn Mock 注入（embedding_backend="mock_injected"）
+  - PostDspSpeakerSimilarityAuditor 混音链前后声纹漂移检测
 """
 
-import sys
 import json
+import sys
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Literal, Optional, Tuple
 
 from ..analyzers.acoustic_profiler import _to_mono
-from ..character import resolve_seedvc_ref
-from ..env import CAMPPLUS_CKPT, SEED_VC_DIR
 from ..interfaces import AuditorPlugin, JobContext
 from ..registry import AUDITORS
+from ..schema.character import resolve_seedvc_ref
+from ..schema.config import get_config
 
 _CAMPPLUS_CLS = None
 
@@ -76,20 +81,114 @@ def _load_campplus_cls(seed_vc_dir: Path):
         sys.modules.update(stashed)
 
 
+def _load_eres2netv2(ckpt_path: Path):
+    """按需 lazy 加载 ERes2NetV2 声纹模型；权重或依赖不可用时返回 None 交由调用方优雅回退。"""
+    if ckpt_path is None or not Path(ckpt_path).is_file():
+        return None
+    try:
+        import torch
+
+        try:
+            from modelscope.models.audio.sv.ERes2NetV2 import ERes2NetV2  # type: ignore
+        except ImportError:
+            from modelscope.models.audio.sv.eres2netv2 import ERes2NetV2  # type: ignore
+
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+        model = ERes2NetV2(feat_dim=80, embedding_size=192)
+        state = torch.load(str(ckpt_path), map_location="cpu")
+        if isinstance(state, dict) and "state_dict" in state and isinstance(state["state_dict"], dict):
+            state = state["state_dict"]
+        model.load_state_dict(state, strict=False)
+        model.eval().to(device)
+        return model
+    except Exception:
+        return None
+
+
+def _extract_voiced_audio_16k(arr_16k):
+    """提取连续完整活跃乐句（每段 >= 0.3s，总上限 35s），避免跳帧破坏 fbank 相位连续性。"""
+    import numpy as np
+
+    if len(arr_16k) < 16000:
+        return None
+    hop = 160
+    nf = len(arr_16k) // hop
+    rms = np.sqrt(np.mean(arr_16k[: nf * hop].reshape(nf, hop) ** 2, axis=1))
+    active = rms >= max(float(np.percentile(rms, 85)) * 0.15, 0.01)
+    if int(active.sum()) < 50:
+        return None
+
+    filled = active.copy()
+    i = 0
+    while i < nf:
+        if not filled[i]:
+            j = i
+            while j < nf and not filled[j]:
+                j += 1
+            if i > 0 and j < nf and (j - i) < 25:
+                filled[i:j] = True
+            i = j
+        else:
+            i += 1
+
+    segs: List[Tuple[int, int]] = []
+    in_s, s0 = False, 0
+    for idx_f, flag in enumerate(filled):
+        if flag and not in_s:
+            s0, in_s = idx_f, True
+        elif not flag and in_s:
+            if idx_f - s0 >= 30:
+                segs.append((s0 * hop, idx_f * hop))
+            in_s = False
+    if in_s and (nf - s0) >= 30:
+        segs.append((s0 * hop, nf * hop))
+
+    max_samples = 35 * 16000
+    if not segs:
+        voiced = arr_16k[: min(len(arr_16k), max_samples)].astype(np.float32)
+    else:
+        total_s = sum(b - a for a, b in segs)
+        if total_s <= max_samples:
+            voiced = np.concatenate([arr_16k[a:b] for a, b in segs]).astype(np.float32)
+        else:
+            chosen = []
+            acc = 0
+            per_seg_cap = max(int(2.5 * 16000), max_samples // max(len(segs), 1))
+            for a, b in segs:
+                take = min(b - a, per_seg_cap, max_samples - acc)
+                if take >= 8000:
+                    mid = (a + b) // 2
+                    sa = max(a, mid - take // 2)
+                    chosen.append(arr_16k[sa : sa + take])
+                    acc += take
+                if acc >= max_samples:
+                    break
+            voiced = (
+                np.concatenate(chosen).astype(np.float32)
+                if chosen
+                else arr_16k[:max_samples].astype(np.float32)
+            )
+    if len(voiced) < 8000:
+        return None
+    return voiced
+
+
 @AUDITORS.register("speaker_similarity_auditor")
 class SpeakerSimilarityAuditor(AuditorPlugin):
-    """基于本地 CAMPPlus 声纹模型的多参考自适应声纹审计（支持按段对齐实际参考与引擎感知修复建议）"""
+    """基于 ERes2NetV2 (首选) / CAMPPlus (回退) 的多参考自适应声纹审计"""
 
-    description = "声纹像度质检 (CAMPPlus 多参考自适应)：量化全曲与 sparse/dense 段落像不像目标角色"
+    description = "声纹像度质检 (ERes2NetV2 首选 / CAMPPlus 自动回退)：量化全曲与 sparse/dense 段落像不像目标角色"
 
     def audit(
         self,
         ctx: JobContext,
         targets: Dict[str, Any],
         params: Optional[Dict[str, Any]] = None,
+        backend: Literal["eres2netv2", "campplus", "auto"] = "auto",
     ) -> Dict[str, Any]:
         cfg = params or {}
         min_sim = float(cfg.get("min_cosine_similarity", 0.58))
+        req_backend = str(cfg.get("backend", backend) if backend == "auto" else backend).lower()
         char_profile = targets.get("character_profile")
         if not isinstance(char_profile, dict):
             return {"passed": True, "warnings": [], "metrics": {"skipped": "缺少 character_profile"}}
@@ -126,78 +225,74 @@ class SpeakerSimilarityAuditor(AuditorPlugin):
 
         model = None
         device = "cpu"
-        if embed_fn is None:
-            ckpt = CAMPPLUS_CKPT if (CAMPPLUS_CKPT and CAMPPLUS_CKPT.is_file()) else (SEED_VC_DIR / "campplus_cn_common.bin")
-            if not ckpt.is_file():
-                return {"passed": True, "warnings": [], "metrics": {"skipped": f"CAMPPlus checkpoint not found: {ckpt}"}}
+        embedding_backend = "none"
 
-            import torch
-            import torchaudio
-
-            CAMPPlus = _load_campplus_cls(SEED_VC_DIR)
-
-            device = "cuda" if torch.cuda.is_available() else "cpu"
-            model = CAMPPlus(feat_dim=80, embedding_size=192)
-            model.load_state_dict(torch.load(str(ckpt), map_location="cpu"))
-            model.eval().to(device)
+        if embed_fn is not None:
+            embedding_backend = "mock_injected"
 
             def _embed(arr_16k: np.ndarray) -> Optional[np.ndarray]:
-                if len(arr_16k) < 16000:
+                emb = embed_fn(arr_16k)
+                if emb is None:
                     return None
-                # 提取连续完整活跃乐句（每段 >= 0.4s，拼接上限 35s），严禁按 10ms 帧跳采破坏语音波形相位与 fbank 连续性
-                hop = 160
-                nf = len(arr_16k) // hop
-                rms = np.sqrt(np.mean(arr_16k[: nf * hop].reshape(nf, hop) ** 2, axis=1))
-                active = rms >= max(float(np.percentile(rms, 85)) * 0.15, 0.01)
-                if int(active.sum()) < 50:
-                    return None
-                # 填补 < 0.25s 短间隙保持乐句连续
-                filled = active.copy()
-                i = 0
-                while i < nf:
-                    if not filled[i]:
-                        j = i
-                        while j < nf and not filled[j]:
-                            j += 1
-                        if i > 0 and j < nf and (j - i) < 25:
-                            filled[i:j] = True
-                        i = j
-                    else:
-                        i += 1
-                segs = []
-                in_s, s0 = False, 0
-                for idx_f, flag in enumerate(filled):
-                    if flag and not in_s:
-                        s0, in_s = idx_f, True
-                    elif not flag and in_s:
-                        if idx_f - s0 >= 30:
-                            segs.append((s0 * hop, idx_f * hop))
-                        in_s = False
-                if in_s and (nf - s0) >= 30:
-                    segs.append((s0 * hop, nf * hop))
-                if not segs:
-                    voiced = arr_16k[: min(len(arr_16k), 35 * 16000)].astype(np.float32)
-                else:
-                    # 均匀抽取完整乐句段至多 35s（保留每段内部 100% 原始连续波形）
-                    max_samples = 35 * 16000
-                    total_s = sum(b - a for a, b in segs)
-                    if total_s <= max_samples:
-                        voiced = np.concatenate([arr_16k[a:b] for a, b in segs]).astype(np.float32)
-                    else:
-                        chosen = []
-                        acc = 0
-                        per_seg_cap = max(int(2.5 * 16000), max_samples // max(len(segs), 1))
-                        for a, b in segs:
-                            take = min(b - a, per_seg_cap, max_samples - acc)
-                            if take >= 8000:
-                                mid = (a + b) // 2
-                                sa = max(a, mid - take // 2)
-                                chosen.append(arr_16k[sa : sa + take])
-                                acc += take
-                            if acc >= max_samples:
-                                break
-                        voiced = np.concatenate(chosen).astype(np.float32) if chosen else arr_16k[:max_samples].astype(np.float32)
-                if len(voiced) < 8000:
+                arr = np.asarray(emb, dtype=np.float32)
+                return arr / (float(np.linalg.norm(arr)) + 1e-9)
+        else:
+            app_cfg = ctx.config if ctx.config is not None else get_config()
+            seed_vc_dir = app_cfg._resolve_path(app_cfg.backends.seed_vc_dir)
+            camp_cfg_ckpt = (
+                app_cfg._resolve_path(app_cfg.backends.campplus_ckpt)
+                if app_cfg.backends.campplus_ckpt is not None
+                else None
+            )
+            eres_cfg_ckpt = (
+                Path(str(cfg["eres2netv2_ckpt"]))
+                if cfg.get("eres2netv2_ckpt")
+                else (
+                    app_cfg._resolve_path(app_cfg.backends.eres2netv2_ckpt)
+                    if app_cfg.backends.eres2netv2_ckpt is not None
+                    else None
+                )
+            )
+
+            if req_backend in ("auto", "eres2netv2") and eres_cfg_ckpt is not None:
+                model = _load_eres2netv2(eres_cfg_ckpt)
+                if model is not None:
+                    embedding_backend = "eres2netv2"
+
+            if model is None:
+                ckpt = (
+                    camp_cfg_ckpt
+                    if (camp_cfg_ckpt is not None and camp_cfg_ckpt.is_file())
+                    else (seed_vc_dir / "campplus_cn_common.bin")
+                )
+                if not ckpt.is_file():
+                    return {
+                        "passed": True,
+                        "warnings": [],
+                        "metrics": {
+                            "skipped": f"ERes2NetV2/CAMPPlus checkpoint not found: {ckpt}",
+                            "embedding_backend": "none",
+                        },
+                    }
+
+                import torch
+
+                CAMPPlus = _load_campplus_cls(seed_vc_dir)
+                device = "cuda" if torch.cuda.is_available() else "cpu"
+                model = CAMPPlus(feat_dim=80, embedding_size=192)
+                model.load_state_dict(torch.load(str(ckpt), map_location="cpu"))
+                model.eval().to(device)
+                embedding_backend = "campplus"
+            else:
+                import torch
+
+                device = "cuda" if torch.cuda.is_available() else "cpu"
+
+            def _embed(arr_16k: np.ndarray) -> Optional[np.ndarray]:
+                import torchaudio
+
+                voiced = _extract_voiced_audio_16k(arr_16k)
+                if voiced is None:
                     return None
                 t = torch.from_numpy(voiced).unsqueeze(0).to(device)
                 feat = torchaudio.compliance.kaldi.fbank(t, num_mel_bins=80, dither=0, sample_frequency=16000)
@@ -206,13 +301,6 @@ class SpeakerSimilarityAuditor(AuditorPlugin):
                     emb = model(feat.unsqueeze(0)).squeeze(0).cpu().numpy()
                 norm = float(np.linalg.norm(emb)) + 1e-9
                 return emb / norm
-        else:
-            def _embed(arr_16k: np.ndarray) -> Optional[np.ndarray]:
-                emb = embed_fn(arr_16k)
-                if emb is None:
-                    return None
-                arr = np.asarray(emb, dtype=np.float32)
-                return arr / (float(np.linalg.norm(arr)) + 1e-9)
 
         # 为去重后的每个参考音频文件计算声纹向量
         file_emb_cache: Dict[str, Optional[np.ndarray]] = {}
@@ -232,7 +320,14 @@ class SpeakerSimilarityAuditor(AuditorPlugin):
         full_emb = _embed(conv_16k)
 
         if ref_emb_default is None or full_emb is None:
-            return {"passed": True, "warnings": [], "metrics": {"skipped": "有效唱段过短无法提取声纹"}}
+            return {
+                "passed": True,
+                "warnings": [],
+                "metrics": {
+                    "skipped": "有效唱段过短无法提取声纹",
+                    "embedding_backend": embedding_backend,
+                },
+            }
 
         def _best_match(emb: np.ndarray, preferred_key: Optional[str] = None) -> tuple[str, float]:
             best_k = "default"
@@ -290,7 +385,6 @@ class SpeakerSimilarityAuditor(AuditorPlugin):
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
 
-        # 若存在多段参考对齐分数，全曲代表分取 max(overall_best_sim, 加权均值)，避免低音主歌+高音副歌混算拉低整体分
         effective_overall_sim = overall_best_sim
         if section_sims:
             effective_overall_sim = round(max(overall_best_sim, float(np.mean(list(section_sims.values())))), 4)
@@ -380,6 +474,7 @@ class SpeakerSimilarityAuditor(AuditorPlugin):
             "warnings": warnings,
             "repair_hints": repair_hints,
             "metrics": {
+                "embedding_backend": embedding_backend,
                 "ref_audio": default_ref.name,
                 "evaluated_refs": sorted(list(ref_embs.keys())),
                 "overall_cosine_similarity": effective_overall_sim,
@@ -397,7 +492,7 @@ class PostDspSpeakerSimilarityAuditor(AuditorPlugin):
     """
     Stage 3 混音后（Post-DSP 干声）声纹保真与音色漂移审计：
     专门检测混音链（EQ/饱和/共振抑制/去齿音/并行压缩）之后、混入伴奏与混响之前的 dry_vocal_wav，
-    避免伴奏污染 CAM++ 特征，同时对比 Stage 2 裸干声量化 dsp_timbre_drift，防止后期 DSP 把角色音色磨变形。
+    避免伴奏污染声纹特征，同时对比 Stage 2 裸干声量化 dsp_timbre_drift，防止后期 DSP 把角色音色磨变形。
     """
 
     description = "混音后 Post-DSP 干声声纹保真质检：量化 DSP 链前后音色漂移量 (dsp_timbre_drift)，防止后期磨丢角色特征"
@@ -442,7 +537,6 @@ class PostDspSpeakerSimilarityAuditor(AuditorPlugin):
         post_sim = float(base_metrics.get("overall_cosine_similarity", 0.0))
         post_sec = base_metrics.get("section_cosine_similarity") or {}
 
-        # 读取 Stage 2 裸干声基线（支持 targets 显式注入或自动从 vocal_audit.json 加载）
         pre_sim: Optional[float] = None
         pre_sec: Dict[str, float] = {}
         if targets.get("pre_dsp_similarity") is not None:
@@ -497,6 +591,7 @@ class PostDspSpeakerSimilarityAuditor(AuditorPlugin):
             "warnings": warnings,
             "repair_hints": repair_hints,
             "metrics": {
+                "embedding_backend": base_metrics.get("embedding_backend", "none"),
                 "evaluated_dry_vocal": dry_path.name,
                 "post_dsp_cosine_similarity": post_sim,
                 "post_dsp_vs_default_similarity": base_metrics.get("overall_vs_default_similarity"),

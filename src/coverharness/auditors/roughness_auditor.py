@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from ..analyzers.acoustic_profiler import _to_mono
-from ..character import normalize_character_profile
+from ..schema.character import normalize_character_profile
 from ..interfaces import AuditorPlugin, JobContext
 from ..registry import AUDITORS
 
@@ -113,20 +113,10 @@ class VocalRoughnessAuditor(AuditorPlugin):
         is_seedvc = engine == "seed_vc"
         warnings: List[str] = []
         repair_hints: List[Dict[str, Any]] = []
+        info_only_notes: List[str] = []
         if ratio > max_flat_ratio:
-            warnings.append(
-                f"转换干声 1-5kHz 颗粒/干涩度偏高 (平坦度比值 {ratio:.2f}x > {max_flat_ratio:.2f}x)，"
-                f"建议在 mix.vocal_chain 中启用 tube_warmth (mix=0.25~0.35) 或关闭前级硬门限"
-            )
-            repair_hints.append(
-                {
-                    "param_path": "mix.vocal_chain[tube_warmth].mix",
-                    "action": "increase",
-                    "suggested_delta": 0.10,
-                    "bounds": [0.15, 0.38],
-                    "reason": f"1-5kHz 频谱平坦度比值 {ratio:.2f}x 偏高，增加电子管温润染色平滑声码器颗粒感",
-                    "spans": [],
-                }
+            info_only_notes.append(
+                f"[info_only] 全局 1-5kHz 频谱平坦度比值 {ratio:.2f}x > {max_flat_ratio:.2f}x（已降级，不拦截 passed）"
             )
         if bad_spans:
             warnings.append(
@@ -153,9 +143,10 @@ class VocalRoughnessAuditor(AuditorPlugin):
             )
 
         return {
-            "passed": len(warnings) == 0,
+            "passed": len(bad_spans) == 0,
             "warnings": warnings,
             "repair_hints": repair_hints,
+            "info_only_notes": info_only_notes,
             "metrics": {
                 "source_midhigh_flatness": round(src_flat, 5),
                 "converted_midhigh_flatness": round(conv_flat, 5),

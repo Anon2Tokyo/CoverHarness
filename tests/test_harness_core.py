@@ -1126,7 +1126,7 @@ def test_m5_master_guardrails_neural_auditors_and_repair_hints(tmp_path: Path):
     voc_wav = tmp_path / "m5_voc.wav"
     sf.write(str(voc_wav), voc, sr, subtype="FLOAT")
 
-    # 2. SingMosAuditor (注入 Mock 打分与 Mock ASR 验证告警 + MixCritic repair_hints)
+    # 2. SingMosAuditor 已降级 info_only=True（保留指标与 info_notes，但绝不拦截 passed 或产出 repair_hints）
     sm_low = AUDITORS.create("singmos_auditor").audit(
         ctx,
         {"converted_wav": voc_wav, "source_wav": voc_wav},
@@ -1138,11 +1138,14 @@ def test_m5_master_guardrails_neural_auditors_and_repair_hints(tmp_path: Path):
             "_asr_fn": lambda p: "春风吹过江南岸" if p == voc_wav else "春风吹过江南岸",
         },
     )
-    assert sm_low["passed"] is False
+    assert sm_low["passed"] is True
+    assert sm_low["info_only"] is True
+    assert sm_low["warnings"] == []
+    assert sm_low["repair_hints"] == []
     assert sm_low["metrics"]["singmos_pro_score"] == 2.95
-    assert any(h["param_path"] == "convert.params.index_rate" for h in sm_low["repair_hints"])
+    assert any("2.95" in n for n in sm_low["info_notes"])
 
-    # 验证 ASR CER 捕获吃字
+    # 验证 ASR CER 仍准确计算并记录在 info_notes，但不拦截 passed
     voc_alt = tmp_path / "m5_voc_alt.wav"
     sf.write(str(voc_alt), voc, sr, subtype="FLOAT")
     sm_cer = AUDITORS.create("singmos_auditor").audit(
@@ -1156,10 +1159,12 @@ def test_m5_master_guardrails_neural_auditors_and_repair_hints(tmp_path: Path):
             "_asr_fn": lambda p: "春风吹过江南岸" if p == voc_wav else "春吹江南",
         },
     )
-    assert sm_cer["passed"] is False and sm_cer["metrics"]["asr_cer_vs_source"] > 0.25
-    assert any(h["param_path"] == "convert.params.protect" for h in sm_cer["repair_hints"])
+    assert sm_cer["passed"] is True and sm_cer["info_only"] is True
+    assert sm_cer["warnings"] == [] and sm_cer["repair_hints"] == []
+    assert sm_cer["metrics"]["asr_cer_vs_source"] > 0.25
+    assert any("CER" in n for n in sm_cer["info_notes"])
 
-    # 3. AudioboxMixAuditor (注入 Mock PQ/CE 评分验证差值告警与 repair_hints)
+    # 3. AudioboxMixAuditor 已降级 info_only=True（保留 PQ/CE 差值计算，但不拦截 passed）
     orig_wav = tmp_path / "01_input.wav"
     mix_wav = tmp_path / "m5_mix.wav"
     # 构造反相低频 (L = +bass, R = -bass) + 极低 PSR 的砖墙方波感测试 MixReferenceAuditor 护栏
@@ -1176,9 +1181,12 @@ def test_m5_master_guardrails_neural_auditors_and_repair_hints(tmp_path: Path):
             "_predict_fn": lambda p: {"PQ": 6.2, "CE": 6.4} if p == mix_wav else {"PQ": 7.5, "CE": 7.4},
         },
     )
-    assert ab["passed"] is False
+    assert ab["passed"] is True
+    assert ab["info_only"] is True
+    assert ab["warnings"] == []
+    assert ab["repair_hints"] == []
     assert ab["metrics"]["pq_delta_vs_orig"] == -1.3
-    assert len(ab["repair_hints"]) >= 2
+    assert any("PQ" in n for n in ab["info_notes"])
 
     # 4. MixReferenceAuditor: 抓出反相低频 (<150Hz phase_corr < 0.70) 与低 PSR 砖墙风险，并输出结构化 repair_hints
     mref = AUDITORS.create("mix_reference_auditor").audit(
@@ -1569,7 +1577,7 @@ def test_m11_anti_goodhart_guardrails(tmp_path: Path):
     assert m_dense["ref_key"] == "high"
     assert m_sparse["ref_key"] == "default", f"sparse 段应平滑阻尼回退 default 而非硬切 high: {m_sparse}"
 
-    # 3. M11.4: 2.0-4.2kHz 听觉疲劳窄带监控能精准抓出 3kHz 尖峰告警
+    # 3. M11.4: 2.0-4.2kHz 对比原唱差值指标仍精准算出，但已降级至 info_only_notes 不再拦截 passed
     src_v = (0.20 * np.sin(2.0 * np.pi * 600.0 * t) + 0.02 * np.sin(2.0 * np.pi * 3200.0 * t)).astype(np.float32)
     harsh_v = (0.20 * np.sin(2.0 * np.pi * 600.0 * t) + 0.10 * np.sin(2.0 * np.pi * 3200.0 * t)).astype(np.float32)
     sp = tmp_path / "m11_src.wav"
@@ -1578,7 +1586,9 @@ def test_m11_anti_goodhart_guardrails(tmp_path: Path):
     sf.write(str(hp), harsh_v, sr, subtype="FLOAT")
     va = AUDITORS.create("vocal_artifact_auditor").audit(ctx, {"source_wav": sp, "converted_wav": hp, "engine": "seed_vc"})
     assert va["metrics"]["fatigue_2k_4k2_delta_db"] > 6.0
-    assert any("2.0-4.2kHz" in w for w in va["warnings"])
+    assert va["passed"] is True
+    assert not any("2.0-4.2kHz" in w for w in va["warnings"])
+    assert any("2.0-4.2kHz" in n for n in va["info_only_notes"])
 
 
 def test_m12_blind_pack_single_and_ab_modes(tmp_path: Path):

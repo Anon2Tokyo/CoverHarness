@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from ..analyzers.acoustic_profiler import _to_mono
-from ..f0 import extract_f0_contour
+from ..utils.f0 import extract_f0_contour
 from ..interfaces import AuditorPlugin, JobContext
 from ..registry import AUDITORS
 

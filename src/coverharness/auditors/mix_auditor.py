@@ -418,6 +418,7 @@ class MixReferenceAuditor(AuditorPlugin):
 
         warnings: List[str] = []
         repair_hints: List[Dict[str, Any]] = []
+        info_only_notes: List[str] = []
 
         if abs(measured_i - target_lufs) > 0.8:
             warnings.append(f"最终响度 {measured_i:.2f} LUFS 偏离目标 {target_lufs:.1f} LUFS")
@@ -601,18 +602,8 @@ class MixReferenceAuditor(AuditorPlugin):
             )
         if ltas_tilt_delta_db is not None and abs(ltas_tilt_delta_db) > 4.0:
             direction = "偏亮/偏薄" if ltas_tilt_delta_db > 0 else "偏暗/偏闷"
-            warnings.append(
-                f"成品相对原曲整体频谱倾斜度{direction} ({ltas_tilt_delta_db:+.2f} dB)，建议微调人声 warm_db / presence_db"
-            )
-            repair_hints.append(
-                {
-                    "param_path": "mix.vocal_chain[vocal_eq_dynamics].presence_db",
-                    "action": "decrease" if ltas_tilt_delta_db > 0 else "increase",
-                    "suggested_delta": -1.5 if ltas_tilt_delta_db > 0 else 1.5,
-                    "bounds": [-4.0, 3.5],
-                    "reason": f"成品 LTAS 明暗倾斜差 {ltas_tilt_delta_db:+.2f} dB",
-                    "spans": [],
-                }
+            info_only_notes.append(
+                f"[info_only] 成品相对原曲整体频谱倾斜度{direction} ({ltas_tilt_delta_db:+.2f} dB，已降级不拦截以防误杀跨性别翻唱)"
             )
         if post_dsp_sib_delta_db is not None and post_dsp_sib_delta_db > 4.5:
             warnings.append(
@@ -684,6 +675,7 @@ class MixReferenceAuditor(AuditorPlugin):
             "passed": len(warnings) == 0,
             "warnings": warnings,
             "repair_hints": repair_hints,
+            "info_only_notes": info_only_notes,
             "metrics": {
                 "measured_lufs": round(measured_i, 2),
                 "measured_true_peak_dbtp": round(measured_tp, 2),
