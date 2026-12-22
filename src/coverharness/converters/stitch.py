@@ -4,6 +4,7 @@
 coverharness/converters/stitch.py - 分段与局部区间重叠余弦交叉淡化拼接工具
 """
 
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 
@@ -344,4 +345,170 @@ def apply_convert_span_overrides(
     sf.write(str(base_converted_wav), result.astype(np.float32), out_sr, subtype="FLOAT")
     print(f"[✓] 已完成 {len(spans)} 处时间戳局部转换修补 -> {base_converted_wav.name}")
     return base_converted_wav
+
+
+def crop_padded_phrase(
+    y: Any,
+    sr: int,
+    pad_left_ms: int,
+    pad_right_ms: int,
+    core_duration_ms: Optional[int] = None,
+) -> Any:
+    """精准裁除乐句前后上下文缓冲，返回核心乐句波形（1D/2D 边界安全）。"""
+    import numpy as np
+
+    if sr <= 0:
+        raise ValueError(f"采样率必须为正整数: sr={sr}")
+
+    arr = np.asarray(y, dtype=np.float32)
+    n = int(arr.shape[0])
+    if n == 0:
+        return arr.copy()
+
+    left = max(0, int(round((float(pad_left_ms) / 1000.0) * float(sr))))
+    right = max(0, int(round((float(pad_right_ms) / 1000.0) * float(sr))))
+    left = min(left, n)
+
+    if core_duration_ms is not None:
+        core_len = max(0, int(round((float(core_duration_ms) / 1000.0) * float(sr))))
+        end = min(n, left + core_len)
+    else:
+        end = max(left, n - right)
+    return arr[left:end].copy()
+
+
+def stitch_phrases_with_crossfade(
+    phrase_wavs: List[Path],
+    phrases: List[Any],
+    out_wav: Path,
+    sr: int = 44100,
+    crossfade_ms: float = 60.0,
+    engines: Optional[List[str]] = None,
+    apply_ltas_between_engines: bool = True,
+) -> Path:
+    """
+    将带前后上下文的 PhraseSegment 音频统一对齐采样率至 sr (44100Hz)，
+    跨引擎相邻乐句自动执行 LTAS 频谱底色对齐，并在交界处施加单位增益余弦交叉淡化写入 FLOAT WAV。
+    """
+    import numpy as np
+    import soundfile as sf
+
+    from ..utils.audio import apply_ltas_match, resample_audio
+
+    if not phrase_wavs or len(phrase_wavs) != len(phrases):
+        raise ValueError(
+            f"phrase_wavs ({len(phrase_wavs)}) 与 phrases ({len(phrases)}) 数量必须一致且非空"
+        )
+    if engines is not None and len(engines) != len(phrases):
+        raise ValueError(f"engines ({len(engines)}) 与 phrases ({len(phrases)}) 数量必须一致")
+    if sr <= 0:
+        raise ValueError(f"采样率必须为正整数: sr={sr}")
+
+    target_sr = int(sr)
+    loaded: List[Any] = []
+    cropped: List[Any] = []
+    any_stereo = False
+
+    for wav_path, phrase in zip(phrase_wavs, phrases):
+        y, file_sr = sf.read(str(wav_path), dtype="float32")
+        if int(file_sr) != target_sr:
+            y = resample_audio(y, orig_sr=int(file_sr), target_sr=target_sr)
+        arr = np.asarray(y, dtype=np.float32)
+        if arr.ndim == 2 and arr.shape[1] >= 2:
+            any_stereo = True
+            arr = arr[:, :2]
+        elif arr.ndim == 2 and arr.shape[1] == 1:
+            arr = arr[:, 0]
+        core_dur_ms = max(0, int(phrase.core_end_ms) - int(phrase.core_start_ms))
+        core_y = crop_padded_phrase(
+            arr,
+            sr=target_sr,
+            pad_left_ms=int(phrase.pad_left_ms),
+            pad_right_ms=int(phrase.pad_right_ms),
+            core_duration_ms=core_dur_ms,
+        )
+        loaded.append(arr)
+        cropped.append(core_y)
+
+    if any_stereo:
+        loaded = [np.stack([a, a], axis=1) if a.ndim == 1 else a for a in loaded]
+        cropped = [np.stack([c, c], axis=1) if c.ndim == 1 else c for c in cropped]
+
+    # 若相邻两句切换了换声引擎，自动对齐至参考引擎的 LTAS 频谱底色
+    ltas_matched_indices: set[int] = set()
+    ref_core = cropped[0]
+    if engines is not None and apply_ltas_between_engines:
+        for i in range(1, len(cropped)):
+            if str(engines[i]) != str(engines[i - 1]):
+                cropped[i] = apply_ltas_match(cropped[i], ref_core, sr=target_sr)
+                loaded[i] = apply_ltas_match(loaded[i], ref_core, sr=target_sr)
+                ltas_matched_indices.add(i)
+
+    min_start_ms = min(int(p.core_start_ms) for p in phrases)
+    max_end_ms = max(int(p.core_end_ms) for p in phrases)
+    total_len = max(1, int(round(((max_end_ms - min_start_ms) / 1000.0) * float(target_sr))))
+    half = max(1, int(round((float(crossfade_ms) / 1000.0) * float(target_sr) * 0.5)))
+
+    if any_stereo:
+        canvas = np.zeros((total_len, 2), dtype=np.float32)
+    else:
+        canvas = np.zeros(total_len, dtype=np.float32)
+    weights = np.zeros(total_len, dtype=np.float32)
+
+    for i, phrase in enumerate(phrases):
+        arr = loaded[i]
+        core_y = cropped[i]
+        pad_l_req = max(0, int(round((float(phrase.pad_left_ms) / 1000.0) * float(target_sr))))
+        pad_l_actual = min(pad_l_req, int(arr.shape[0]))
+        core_start_in_arr = pad_l_actual
+        core_end_in_arr = min(int(arr.shape[0]), core_start_in_arr + int(core_y.shape[0]))
+
+        s0 = max(0, int(round(((int(phrase.core_start_ms) - min_start_ms) / 1000.0) * float(target_sr))))
+        s1 = min(total_len, s0 + int(core_y.shape[0]))
+        if s1 <= s0:
+            continue
+
+        # 利用原始上下文 padding 做真实重叠余弦交叉淡化（保持单位增益无 V-dip）
+        left_avail = min(half, core_start_in_arr, s0) if s0 > 0 else 0
+        right_avail = min(half, int(arr.shape[0]) - core_end_in_arr, total_len - s1) if s1 < total_len else 0
+
+        ext_s0 = s0 - left_avail
+        ext_s1 = s1 + right_avail
+        seg = arr[core_start_in_arr - left_avail : core_end_in_arr + right_avail].astype(np.float32, copy=False)
+        seg_len = int(seg.shape[0])
+        target_len = ext_s1 - ext_s0
+        if seg_len > target_len:
+            seg = seg[:target_len]
+            seg_len = target_len
+        elif seg_len < target_len:
+            ext_s1 = ext_s0 + seg_len
+
+        w = np.ones(seg_len, dtype=np.float32)
+        if left_avail > 0:
+            f_in = min(2 * left_avail, seg_len)
+            if f_in > 0:
+                idx = np.arange(f_in, dtype=np.float32) + 0.5
+                w[:f_in] *= 0.5 * (1.0 - np.cos(np.pi * idx / float(f_in)))
+        if right_avail > 0:
+            f_out = min(2 * right_avail, seg_len)
+            if f_out > 0:
+                idx = np.arange(f_out, dtype=np.float32) + 0.5
+                w[-f_out:] *= 0.5 * (1.0 + np.cos(np.pi * idx / float(f_out)))
+
+        if any_stereo:
+            canvas[ext_s0:ext_s1] += seg * w[:, None]
+        else:
+            canvas[ext_s0:ext_s1] += seg * w
+        weights[ext_s0:ext_s1] += w
+
+    nonzero = weights > 1e-6
+    if any_stereo:
+        canvas[nonzero] /= weights[nonzero, None]
+    else:
+        canvas[nonzero] /= weights[nonzero]
+
+    out_path = Path(out_wav)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    sf.write(str(out_path), canvas.astype(np.float32), target_sr, subtype="FLOAT")
+    return out_path
 

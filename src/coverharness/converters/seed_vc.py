@@ -12,8 +12,14 @@ import subprocess
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from ..character import resolve_seedvc_finetune, resolve_seedvc_ref
-from ..env import SEED_VC_DIR, log_banner
+from ..schema.character import resolve_seedvc_finetune, resolve_seedvc_ref
+from ..schema.config import get_config
+from ..utils.audio import log_banner
+
+
+def _get_seed_vc_dir() -> Path:
+    cfg = get_config()
+    return cfg._resolve_path(cfg.backends.seed_vc_dir)
 from ..interfaces import ConverterPlugin, JobContext
 from ..registry import CONVERTERS
 from .stitch import blend_section_tracks, pad_and_merge_ranges
@@ -292,7 +298,8 @@ def _run_seedvc_batch(
     params: Dict[str, Any],
     allowed_ranges: Optional[List[Tuple[float, float]]] = None,
 ) -> Optional[Path]:
-    infer_script = SEED_VC_DIR / "inference.py"
+    seed_vc_dir = _get_seed_vc_dir()
+    infer_script = seed_vc_dir / "inference.py"
     if not infer_script.is_file():
         raise FileNotFoundError(f"未找到 Seed-VC 推理脚本: {infer_script}")
 
@@ -336,7 +343,7 @@ def _run_seedvc_batch(
         f"bridge={use_bridge} (alpha={style_alpha:.2f}, f0_lp={f0_cutoff:.1f}Hz, ov={overlap_frames})"
     )
 
-    hf_cache_f = SEED_VC_DIR / "checkpoints" / "hf_cache"
+    hf_cache_f = seed_vc_dir / "checkpoints" / "hf_cache"
     hf_cache_f.mkdir(parents=True, exist_ok=True)
     out_dir = work_dir / "raw_out"
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -347,7 +354,7 @@ def _run_seedvc_batch(
             sys.executable,
             str(bridge_script),
             "--seed-vc-dir",
-            str(SEED_VC_DIR.resolve()),
+            str(seed_vc_dir.resolve()),
             "--source",
             str(packed_src.resolve()),
             "--target",
@@ -413,7 +420,7 @@ def _run_seedvc_batch(
     env = os.environ.copy()
     env["HF_HOME"] = str(hf_cache_f)
     env["HF_HUB_CACHE"] = str(hf_cache_f)
-    subprocess.run(cmd, cwd=str(SEED_VC_DIR), env=env, check=True)
+    subprocess.run(cmd, cwd=str(seed_vc_dir), env=env, check=True)
 
     wavs = sorted(out_dir.glob("vc_*.wav"), key=lambda p: p.stat().st_mtime, reverse=True)
     if not wavs:
@@ -445,7 +452,7 @@ def _resolve_phrase_routing_spans(
     import soundfile as sf
 
     from ..analyzers.features import analyze_phrase_routing, match_ref_for_acoustic_features
-    from ..f0 import extract_f0_contour
+    from ..utils.f0 import extract_f0_contour
 
     char_ap = (character_profile or {}).get("acoustic_profile") or {}
     refs_prof = char_ap.get("refs_profile") if isinstance(char_ap, dict) else None

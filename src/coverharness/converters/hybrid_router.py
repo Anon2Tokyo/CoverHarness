@@ -9,7 +9,7 @@ import shutil
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from ..env import log_banner
+from ..utils.audio import log_banner
 from ..interfaces import ConverterPlugin, JobContext
 from ..registry import CONVERTERS
 from .stitch import blend_section_tracks, pad_and_merge_ranges
