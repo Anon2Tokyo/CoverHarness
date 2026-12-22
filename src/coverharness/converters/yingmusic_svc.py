@@ -76,6 +76,8 @@ def _run_yingmusic_infer(
     pitch: int,
     params: Dict[str, Any],
 ) -> Path:
+    import shutil
+
     cfg = get_config()
     ym_dir_raw = cfg.backends.yingmusic_dir
     if ym_dir_raw is None:
@@ -84,32 +86,74 @@ def _run_yingmusic_infer(
             "请在 coverharness.toml 中配置 yingmusic_dir 或使用 seed_vc 兜底 / 注入 _infer_fn。"
         )
     ym_dir = cfg._resolve_path(ym_dir_raw)
-    infer_script = ym_dir / "inference.py"
+    infer_script = ym_dir / "my_inference.py"
     if not infer_script.is_file():
-        raise FileNotFoundError(f"未找到 YingMusic-SVC 推理脚本: {infer_script}")
-    if ckpt_path is None or not ckpt_path.is_file():
-        raise FileNotFoundError(f"未找到 YingMusic-SVC 微调权重: {ckpt_path}")
+        infer_script = ym_dir / "inference.py"
+    if not infer_script.is_file():
+        raise FileNotFoundError(f"未找到 YingMusic-SVC 推理脚本: {ym_dir / 'my_inference.py'}")
+
+    eff_ckpt = ckpt_path
+    if eff_ckpt is None or not eff_ckpt.is_file():
+        default_full = ym_dir / "checkpoints" / "YingMusic-SVC-full.pt"
+        if default_full.is_file():
+            eff_ckpt = default_full
+        else:
+            raise FileNotFoundError(f"未找到 YingMusic-SVC 权重: {ckpt_path} 或 {default_full}")
 
     output_wav.parent.mkdir(parents=True, exist_ok=True)
-    cmd = [
-        sys.executable,
-        str(infer_script),
-        "--source",
-        str(Path(input_wav).resolve()),
-        "--output",
-        str(Path(output_wav).resolve()),
-        "--checkpoint",
-        str(ckpt_path.resolve()),
-        "--semi-tone-shift",
-        str(int(pitch)),
-        "--seed",
-        str(int(params.get("seed", 42))),
-        "--diffusion-steps",
-        str(int(params.get("diffusion_steps", 40))),
-        "--cfg-rate",
-        str(float(params.get("cfg_rate", 0.7))),
-    ]
-    subprocess.run(cmd, cwd=str(ym_dir), env=os.environ.copy(), check=True)
+    if infer_script.name == "my_inference.py":
+        target_ref = params.get("target_ref_wav") or params.get("ref_wav")
+        if not target_ref or not Path(str(target_ref)).is_file():
+            raise FileNotFoundError(f"YingMusic-SVC my_inference.py 需要参考干声 target_ref_wav: {target_ref}")
+        expname = f"ch_{output_wav.stem}"
+        config_yml = ym_dir / "configs" / "YingMusic-SVC.yml"
+        cmd = [
+            sys.executable,
+            str(infer_script),
+            "--source",
+            str(Path(input_wav).resolve()),
+            "--target",
+            str(Path(str(target_ref)).resolve()),
+            "--diffusion-steps",
+            str(int(params.get("diffusion_steps", 40))),
+            "--checkpoint",
+            str(eff_ckpt.resolve()),
+            "--expname",
+            expname,
+            "--cuda",
+            str(params.get("cuda", "0")),
+            "--fp16",
+            str(bool(params.get("fp16", True))),
+            "--config",
+            str(config_yml.resolve()),
+        ]
+        subprocess.run(cmd, cwd=str(ym_dir), env=os.environ.copy(), check=True)
+        out_dir = ym_dir / "outputs" / expname
+        produced = sorted(out_dir.glob("*.wav"), key=lambda p: p.stat().st_mtime, reverse=True) if out_dir.is_dir() else []
+        if not produced:
+            raise RuntimeError(f"YingMusic-SVC 未在 {out_dir} 生成有效输出")
+        shutil.copy2(str(produced[0]), str(output_wav))
+    else:
+        cmd = [
+            sys.executable,
+            str(infer_script),
+            "--source",
+            str(Path(input_wav).resolve()),
+            "--output",
+            str(Path(output_wav).resolve()),
+            "--checkpoint",
+            str(eff_ckpt.resolve()),
+            "--semi-tone-shift",
+            str(int(pitch)),
+            "--seed",
+            str(int(params.get("seed", 42))),
+            "--diffusion-steps",
+            str(int(params.get("diffusion_steps", 40))),
+            "--cfg-rate",
+            str(float(params.get("cfg_rate", 0.7))),
+        ]
+        subprocess.run(cmd, cwd=str(ym_dir), env=os.environ.copy(), check=True)
+
     if not output_wav.is_file() or output_wav.stat().st_size == 0:
         raise RuntimeError(f"YingMusic-SVC 未生成有效输出: {output_wav}")
     return output_wav

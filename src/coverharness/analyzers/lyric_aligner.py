@@ -98,8 +98,16 @@ def align_with_qwen3(
         return None
 
     try:
+        from ..schema.config import get_config
+
+        cfg = get_config()
+        model_ref = "Qwen/Qwen3-ForcedAligner-0.6B"
+        if cfg.backends.qwen_aligner_dir is not None:
+            local_dir = cfg._resolve_path(cfg.backends.qwen_aligner_dir)
+            if local_dir.is_dir():
+                model_ref = str(local_dir)
         lang_map = {"zh": "Chinese", "yue": "Cantonese", "en": "English", "ja": "Japanese"}
-        model = Qwen3ForcedAligner.from_pretrained("Qwen/Qwen3-ForcedAligner-0.6B")
+        model = Qwen3ForcedAligner.from_pretrained(model_ref)
         results = model.align(
             audio=str(target_path),
             text=lyrics,

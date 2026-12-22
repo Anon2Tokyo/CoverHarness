@@ -434,3 +434,138 @@ def select_best_epoch(
         "best_score": float(best["score"]),
         "leaderboard": leaderboard,
     }
+
+
+def build_colab_a100_trainer_fn(
+    colab_script_path: Path,
+    *,
+    session_prefix: str = "ch_train",
+    drive_root: str = "/content/drive/MyDrive/CoverHarness",
+    proxy_url: Optional[str] = None,
+    _worker: Optional[Any] = None,
+) -> Callable[[Dict[str, Any]], Dict[str, Any]]:
+    """
+    构造面向 Colab A100 的 Stage 0 真实训练回调（通过 ColabA100WorkerBackend 执行，
+    跑完在 finally 中强制 colab stop 绝不挂机烧 CCU）。
+    """
+    from ..runtime.colab_worker import ColabA100WorkerBackend
+
+    worker = _worker if _worker is not None else ColabA100WorkerBackend(proxy_url=proxy_url, drive_root=drive_root)
+    script = Path(colab_script_path)
+
+    def _run(spec: Dict[str, Any]) -> Dict[str, Any]:
+        char_id = str(spec.get("character_id", "char"))
+        variant = str(spec.get("variant") or spec.get("engine") or "clean")
+        session_name = f"{session_prefix}_{char_id}_{variant}"[:40]
+        res = worker.submit(
+            {
+                "session": session_name,
+                "gpu_type": "A100",
+                "mount_drive": True,
+                "exec_file": str(script),
+                "timeout": 0,
+                "fallback_to_local": False,
+                "env": {
+                    "CH_TRAIN_SPEC_JSON": json.dumps(spec, ensure_ascii=False),
+                    "CH_DRIVE_ROOT": drive_root,
+                },
+            }
+        )
+        stdout = str(res.get("stdout") or "")
+        # 解析远端脚本末尾打印的 JSON 结果行（前缀 CH_TRAIN_RESULT:）
+        for line in reversed(stdout.splitlines()):
+            if line.startswith("CH_TRAIN_RESULT:"):
+                payload = json.loads(line[len("CH_TRAIN_RESULT:") :].strip())
+                if isinstance(payload, dict):
+                    return payload
+        return {
+            "status": "completed" if res.get("ok") else "failed",
+            "loss_history": [],
+            "stdout": stdout,
+            "sample_rate": int(spec.get("sample_rate", 48000)),
+        }
+
+    return _run
+
+
+def build_epoch_evaluator(
+    *,
+    config: Optional[Any] = None,
+    pitch: int = 0,
+    f0_method: str = "rmvpe",
+    index_path: Optional[Path] = None,
+) -> Callable[[Path, Path, Dict[str, Any]], AuditScoreCard]:
+    """
+    构造真实 Epoch 盲评回调：对每个候选 .pth 用 rvc_applio 转换测试音频，
+    再跑 6 项硬排雷门禁（声纹 ERes2NetV2 + 音准 cents + 局部粗糙度 + 齿音/底噪）返回 AuditScoreCard。
+    """
+    from ..auditors import aggregate_six_gate_scorecard
+    from ..interfaces import JobContext
+    from ..registry import AUDITORS, CONVERTERS
+    from ..schema.config import get_config
+    from ..utils.audio import resolve_ffmpeg
+
+    cfg = config if config is not None else get_config()
+    ffmpeg_bin, ffprobe_bin = resolve_ffmpeg(cfg)
+
+    def _eval(ckpt_path: Path, test_wav: Path, character_profile: Dict[str, Any]) -> AuditScoreCard:
+        eval_dir = ckpt_path.parent / f"_epoch_eval_{ckpt_path.stem}"
+        eval_dir.mkdir(parents=True, exist_ok=True)
+        out_wav = eval_dir / f"{ckpt_path.stem}_eval.wav"
+        ctx = JobContext(
+            job_dir=eval_dir,
+            ffmpeg_bin=ffmpeg_bin,
+            ffprobe_bin=ffprobe_bin,
+            character=str(character_profile.get("character", "")),
+            song_title=ckpt_path.stem,
+            metadata={},
+            config=cfg,
+        )
+        prof_override = dict(character_profile)
+        models_ov = dict(prof_override.get("models") or {})
+        models_ov["clean_primary_pth"] = str(ckpt_path)
+        if index_path is not None and Path(index_path).is_file():
+            models_ov["clean_index"] = str(index_path)
+            prof_override["index_file"] = str(index_path)
+        prof_override["models"] = models_ov
+        prof_override["model_file"] = str(ckpt_path)
+
+        converter = CONVERTERS.create("rvc_applio")
+        converter.convert(
+            ctx,
+            source_wav=Path(test_wav),
+            output_wav=out_wav,
+            character_profile=prof_override,
+            convert_cfg={
+                "engine": "rvc_applio",
+                "pitch": int(pitch),
+                "params": {
+                    "f0_method": f0_method,
+                    "index_rate": 0.65 if (index_path and Path(index_path).is_file()) else 0.0,
+                    "protect": 0.35,
+                    "volume_envelope": 0.25,
+                },
+            },
+        )
+        reports: Dict[str, Dict[str, Any]] = {}
+        for aud_name in (
+            "pitch_f0_auditor",
+            "speaker_similarity_auditor",
+            "vocal_roughness_auditor",
+            "vocal_artifact_auditor",
+        ):
+            if AUDITORS.has(aud_name):
+                reports[aud_name] = AUDITORS.create(aud_name).audit(
+                    ctx,
+                    {
+                        "source_wav": Path(test_wav),
+                        "converted_wav": out_wav,
+                        "character_profile": prof_override,
+                        "pitch": int(pitch),
+                        "engine": "rvc_applio",
+                        "convert_cfg": {"engine": "rvc_applio", "params": {}},
+                    },
+                )
+        return aggregate_six_gate_scorecard(reports)
+
+    return _eval

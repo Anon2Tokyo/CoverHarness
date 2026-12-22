@@ -40,6 +40,8 @@ class BackendsConfig(BaseModel):
     seed_vc_dir: Path = Path("engine/seed-vc")
     yingmusic_dir: Optional[Path] = None
     soulx_dir: Optional[Path] = None
+    qwen_aligner_dir: Optional[Path] = None
+    applio_pretrained_dir: Optional[Path] = None
     campplus_ckpt: Optional[Path] = None
     eres2netv2_ckpt: Optional[Path] = None
 
@@ -204,6 +206,10 @@ def load_config(
     backend_env_map = {
         "COVERHARNESS_APPLIO_DIR": "applio_dir",
         "COVERHARNESS_SEEDVC_DIR": "seed_vc_dir",
+        "COVERHARNESS_YINGMUSIC_DIR": "yingmusic_dir",
+        "COVERHARNESS_SOULX_DIR": "soulx_dir",
+        "COVERHARNESS_QWEN_ALIGNER_DIR": "qwen_aligner_dir",
+        "COVERHARNESS_APPLIO_PRETRAINED_DIR": "applio_pretrained_dir",
         "COVERHARNESS_CAMPPLUS_CKPT": "campplus_ckpt",
         "COVERHARNESS_ERES2NETV2_CKPT": "eres2netv2_ckpt",
     }
@@ -239,7 +245,16 @@ def load_config(
         "applio_dir": "engine/Applio",
         "seed_vc_dir": "engine/seed-vc",
     }
-    for key in ("applio_dir", "seed_vc_dir", "yingmusic_dir", "soulx_dir", "campplus_ckpt", "eres2netv2_ckpt"):
+    for key in (
+        "applio_dir",
+        "seed_vc_dir",
+        "yingmusic_dir",
+        "soulx_dir",
+        "qwen_aligner_dir",
+        "applio_pretrained_dir",
+        "campplus_ckpt",
+        "eres2netv2_ckpt",
+    ):
         raw = backends_sec.get(key)
         if raw is not None and str(raw) != "":
             backends_sec[key] = _resolve_against_base(raw, base_dir)

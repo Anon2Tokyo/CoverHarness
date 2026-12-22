@@ -82,25 +82,82 @@ def _load_campplus_cls(seed_vc_dir: Path):
 
 
 def _load_eres2netv2(ckpt_path: Path):
-    """按需 lazy 加载 ERes2NetV2 声纹模型；权重或依赖不可用时返回 None 交由调用方优雅回退。"""
-    if ckpt_path is None or not Path(ckpt_path).is_file():
+    """按需 lazy 加载 ERes2NetV2 声纹模型；支持 HF safetensors 目录或 ModelScope ckpt，不可用时返回 None。"""
+    if ckpt_path is None:
         return None
+    p = Path(ckpt_path)
+    if not p.exists():
+        return None
+
     try:
+        import importlib.util
+        import json as _json
+        import types
         import torch
 
-        try:
-            from modelscope.models.audio.sv.ERes2NetV2 import ERes2NetV2  # type: ignore
-        except ImportError:
-            from modelscope.models.audio.sv.eres2netv2 import ERes2NetV2  # type: ignore
-
         device = "cuda" if torch.cuda.is_available() else "cpu"
-        model = ERes2NetV2(feat_dim=80, embedding_size=192)
-        state = torch.load(str(ckpt_path), map_location="cpu")
-        if isinstance(state, dict) and "state_dict" in state and isinstance(state["state_dict"], dict):
-            state = state["state_dict"]
-        model.load_state_dict(state, strict=False)
-        model.eval().to(device)
-        return model
+
+        # 路径 1: 本地 HF 目录（如 artyomboyko/eres2netv2-192，含 eres2netv2_core.py + model.safetensors）
+        model_dir = p if p.is_dir() else p.parent
+        core_py = model_dir / "eres2netv2_core.py"
+        safetensors_file = p if (p.is_file() and p.suffix == ".safetensors") else (model_dir / "model.safetensors")
+        if core_py.is_file() and safetensors_file.is_file():
+            from safetensors.torch import load_file as _load_safetensors
+
+            pkg_name = "_ch_eres2netv2_pkg"
+            pkg = types.ModuleType(pkg_name)
+            pkg.__path__ = [str(model_dir)]
+            sys.modules[pkg_name] = pkg
+            for mod_name in ("pooling_layers", "fusion", "eres2netv2_core"):
+                mod_file = model_dir / f"{mod_name}.py"
+                if mod_file.is_file():
+                    spec = importlib.util.spec_from_file_location(f"{pkg_name}.{mod_name}", str(mod_file))
+                    if spec and spec.loader:
+                        mod = importlib.util.module_from_spec(spec)
+                        sys.modules[f"{pkg_name}.{mod_name}"] = mod
+                        spec.loader.exec_module(mod)
+
+            core_mod = sys.modules.get(f"{pkg_name}.eres2netv2_core")
+            if core_mod is not None and hasattr(core_mod, "ERes2NetV2"):
+                cfg_file = model_dir / "config.json"
+                cfg_data = _json.loads(cfg_file.read_text(encoding="utf-8")) if cfg_file.is_file() else {}
+                raw_blocks = cfg_data.get("num_blocks", [3, 4, 6, 3])
+                num_blocks = [int(x) for x in raw_blocks] if isinstance(raw_blocks, (list, tuple)) else [3, 4, 6, 3]
+                model = core_mod.ERes2NetV2(
+                    feat_dim=int(cfg_data.get("feat_dim", 80)),
+                    embedding_size=int(cfg_data.get("embedding_size", 192)),
+                    num_blocks=num_blocks,
+                    m_channels=int(cfg_data.get("m_channels", 64)),
+                    baseWidth=int(cfg_data.get("base_width", 26)),
+                    scale=int(cfg_data.get("scale", 2)),
+                    expansion=int(cfg_data.get("expansion", 2)),
+                    pooling_func=str(cfg_data.get("pooling_func", "TSTP")),
+                    two_emb_layer=bool(cfg_data.get("two_emb_layer", False)),
+                )
+                raw_sd = _load_safetensors(str(safetensors_file), device="cpu")
+                cleaned_sd = {
+                    (k[len("encoder.") :] if k.startswith("encoder.") else k): v
+                    for k, v in raw_sd.items()
+                }
+                model.load_state_dict(cleaned_sd, strict=False)
+                model.eval().to(device)
+                return model
+
+        # 路径 2: ModelScope 官方 ERes2NetV2 checkpoint
+        if p.is_file():
+            try:
+                from modelscope.models.audio.sv.ERes2NetV2 import ERes2NetV2  # type: ignore
+            except ImportError:
+                from modelscope.models.audio.sv.eres2netv2 import ERes2NetV2  # type: ignore
+
+            model = ERes2NetV2(feat_dim=80, embedding_size=192)
+            state = torch.load(str(p), map_location="cpu")
+            if isinstance(state, dict) and "state_dict" in state and isinstance(state["state_dict"], dict):
+                state = state["state_dict"]
+            model.load_state_dict(state, strict=False)
+            model.eval().to(device)
+            return model
+        return None
     except Exception:
         return None
 

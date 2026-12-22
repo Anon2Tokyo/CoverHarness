@@ -171,6 +171,33 @@ class ColabWorkerBackend(RuntimeBackend):
             extra_env=extra_env,
         )
 
+    def gdrive_mkdir(
+        self,
+        name: str,
+        parent_id: Optional[str] = None,
+        extra_env: Optional[Dict[str, Any]] = None,
+    ) -> subprocess.CompletedProcess:
+        cmd = [self.gdrive_bin, "mutate", "mkdir", str(name)]
+        if parent_id:
+            cmd.extend(["--parent", str(parent_id)])
+        return self._run_cmd(cmd, extra_env=extra_env)
+
+    def gdrive_ls(
+        self,
+        folder_id: Optional[str] = None,
+        max_results: int = 100,
+        as_json: bool = True,
+        extra_env: Optional[Dict[str, Any]] = None,
+    ) -> subprocess.CompletedProcess:
+        cmd = [self.gdrive_bin, "readonly", "ls"]
+        if folder_id:
+            cmd.append(str(folder_id))
+        if max_results > 0:
+            cmd.extend(["--max", str(int(max_results))])
+        if as_json:
+            cmd.append("--json")
+        return self._run_cmd(cmd, extra_env=extra_env)
+
     def submit(self, job_spec: Dict[str, Any]) -> Dict[str, Any]:
         """
         提交云端 Colab 任务。
@@ -195,10 +222,18 @@ class ColabWorkerBackend(RuntimeBackend):
         gpu_type = str(job_spec.get("gpu_type") or self.gpu_type)
         drive_root = str(job_spec.get("drive_root") or self._resolve_drive_root())
         mount_drive = bool(job_spec.get("mount_drive", True))
+        session_name = str(job_spec.get("session") or "").strip() or None
+        high_mem = bool(job_spec.get("high_mem", False))
+        timeout = job_spec.get("timeout")
+        ephemeral_run = bool(job_spec.get("ephemeral_run", False))
         extra_env = job_spec.get("env")
         executed_commands: List[List[str]] = []
         last_stdout = ""
         last_stderr = ""
+        self._active_session_name = session_name
+
+        def _session_flags() -> List[str]:
+            return ["-s", session_name] if session_name else []
 
         def _exec(cmd: List[str]) -> subprocess.CompletedProcess:
             nonlocal last_stdout, last_stderr
@@ -221,37 +256,62 @@ class ColabWorkerBackend(RuntimeBackend):
                     cmd.extend(["--mime-type", mime])
                 _exec(cmd)
 
-            # 2. 创建/连接 Colab GPU 会话并可选挂载 Google Drive
-            new_cmd = [self.colab_bin, "new", "--gpu", gpu_type]
-            _exec(new_cmd)
-            self._session_active = True
-
-            if mount_drive:
-                _exec([self.colab_bin, "drivemount"])
-
-            # 3. 上传输入并执行脚本
-            for item in job_spec.get("uploads") or []:
-                local_src, remote_dst = _normalize_transfer_item(item, direction="upload")
-                cmd = [self.colab_bin, "upload", local_src]
-                if remote_dst:
-                    cmd.append(remote_dst)
-                _exec(cmd)
-
-            script = job_spec.get("script")
-            if script:
-                run_cmd = [self.colab_bin, "run", str(script)]
+            # 2a. colab 0.8.0 一次性脚本模式（自带创建并释放 VM）
+            if ephemeral_run and job_spec.get("script"):
+                run_cmd = [self.colab_bin, "run", "--gpu", gpu_type]
+                if high_mem:
+                    run_cmd.append("--high-mem")
+                if timeout is not None:
+                    run_cmd.extend(["--timeout", str(timeout)])
+                run_cmd.append(str(job_spec["script"]))
                 run_cmd.extend(str(arg) for arg in (job_spec.get("script_args") or []))
                 _exec(run_cmd)
-            elif job_spec.get("exec_code"):
-                _exec([self.colab_bin, "exec", str(job_spec["exec_code"])])
+            else:
+                # 2b. 创建/连接 Colab GPU 会话并可选挂载 Google Drive
+                new_cmd = [self.colab_bin, "new", "--gpu", gpu_type]
+                if session_name:
+                    new_cmd.extend(["-s", session_name])
+                if high_mem:
+                    new_cmd.append("--high-mem")
+                _exec(new_cmd)
+                self._session_active = True
 
-            # 4. 下载远端产物与可选 gdrive 回传
-            for item in job_spec.get("downloads") or []:
-                remote_src, local_dst = _normalize_transfer_item(item, direction="download")
-                cmd = [self.colab_bin, "download", remote_src]
-                if local_dst:
-                    cmd.append(local_dst)
-                _exec(cmd)
+                if mount_drive:
+                    _exec([self.colab_bin, "drivemount", *_session_flags()])
+
+                # 3. 上传输入并执行脚本
+                for item in job_spec.get("uploads") or []:
+                    local_src, remote_dst = _normalize_transfer_item(item, direction="upload")
+                    cmd = [self.colab_bin, "upload", *_session_flags(), local_src]
+                    if remote_dst:
+                        cmd.append(remote_dst)
+                    _exec(cmd)
+
+                exec_file = job_spec.get("exec_file")
+                script = job_spec.get("script")
+                if exec_file:
+                    exec_cmd = [self.colab_bin, "exec", *_session_flags(), "-f", str(exec_file)]
+                    if timeout is not None:
+                        exec_cmd.extend(["--timeout", str(timeout)])
+                    _exec(exec_cmd)
+                elif script:
+                    run_cmd = [self.colab_bin, "run", str(script)]
+                    run_cmd.extend(str(arg) for arg in (job_spec.get("script_args") or []))
+                    _exec(run_cmd)
+                elif job_spec.get("exec_code"):
+                    exec_cmd = [self.colab_bin, "exec", *_session_flags()]
+                    if timeout is not None:
+                        exec_cmd.extend(["--timeout", str(timeout)])
+                    exec_cmd.append(str(job_spec["exec_code"]))
+                    _exec(exec_cmd)
+
+                # 4. 下载远端产物与可选 gdrive 回传
+                for item in job_spec.get("downloads") or []:
+                    remote_src, local_dst = _normalize_transfer_item(item, direction="download")
+                    cmd = [self.colab_bin, "download", *_session_flags(), remote_src]
+                    if local_dst:
+                        cmd.append(local_dst)
+                    _exec(cmd)
 
             for dl in job_spec.get("gdrive_downloads") or []:
                 _exec([self.gdrive_bin, "readonly", "download", str(dl["file_id"]), "--out", str(dl["out"])])
@@ -262,6 +322,7 @@ class ColabWorkerBackend(RuntimeBackend):
                 "effective_backend": requested_backend,
                 "fallback_used": False,
                 "gpu_type": gpu_type,
+                "session": session_name,
                 "drive_root": drive_root,
                 "commands": executed_commands,
                 "stdout": last_stdout,
@@ -270,16 +331,22 @@ class ColabWorkerBackend(RuntimeBackend):
             }
         finally:
             # 5. 强制释放云端运行时，绝不因异常漏关 GPU
-            self.release()
+            if not ephemeral_run:
+                self.release(session=session_name)
 
-    def release(self) -> None:
+    def release(self, session: Optional[str] = None) -> None:
         """执行 colab stop 释放运行时，安全忽略释放阶段的次要异常。"""
+        target_session = session or getattr(self, "_active_session_name", None)
+        cmd = [self.colab_bin, "stop"]
+        if target_session:
+            cmd.extend(["-s", str(target_session)])
         try:
-            self._run_cmd([self.colab_bin, "stop"], check=False)
+            self._run_cmd(cmd, check=False)
         except Exception as exc:
             logger.warning("释放 Colab 会话失败（已安全忽略）: %s", exc)
         finally:
             self._session_active = False
+            self._active_session_name = None
 
 
 @RUNTIME_BACKENDS.register("colab_l4")

@@ -266,6 +266,41 @@ def test_colab_worker_happy_path_proxy_and_auto_stop(monkeypatch: pytest.MonkeyP
     assert calls[-1]["cmd"] == ["gdrive", "readonly", "quota"]
 
 
+def test_colab_worker_session_exec_file_and_ephemeral_run(monkeypatch: pytest.MonkeyPatch):
+    calls: List[List[str]] = []
+
+    def _mock_runner(cmd: List[str], env: Dict[str, str]) -> subprocess.CompletedProcess:
+        calls.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0, stdout="CH_TRAIN_RESULT:{\"status\":\"completed\"}", stderr="")
+
+    monkeypatch.setattr("coverharness.runtime.colab_worker.shutil.which", lambda name: f"/bin/{name}")
+    worker = ColabA100WorkerBackend(_runner=_mock_runner)
+
+    # 1. Persistent session mode (colab 0.8.0: new -s -> drivemount -s -> exec -s -f -> stop -s)
+    res_s = worker.submit(
+        {
+            "session": "ch_train_nina",
+            "mount_drive": True,
+            "exec_file": "train.py",
+            "timeout": 0,
+        }
+    )
+    assert res_s["ok"] is True
+    assert res_s["session"] == "ch_train_nina"
+    assert calls == [
+        ["colab", "new", "--gpu", "A100", "-s", "ch_train_nina"],
+        ["colab", "drivemount", "-s", "ch_train_nina"],
+        ["colab", "exec", "-s", "ch_train_nina", "-f", "train.py", "--timeout", "0"],
+        ["colab", "stop", "-s", "ch_train_nina"],
+    ]
+
+    # 2. Ephemeral run mode (colab 0.8.0: colab run --gpu A100 --timeout 0 script.py)
+    calls.clear()
+    res_e = worker.submit({"ephemeral_run": True, "script": "once.py", "timeout": 0})
+    assert res_e["ok"] is True
+    assert calls == [["colab", "run", "--gpu", "A100", "--timeout", "0", "once.py"]]
+
+
 def test_colab_worker_always_stops_on_remote_exception(monkeypatch: pytest.MonkeyPatch):
     cmds: List[List[str]] = []
 

@@ -371,6 +371,30 @@ def test_select_best_epoch(tmp_path: Path):
     assert res["leaderboard"][0]["epoch"] == 200
 
 
+def test_build_colab_a100_trainer_fn_parses_result_and_stops(tmp_path: Path):
+    from coverharness.core.trainer import build_colab_a100_trainer_fn
+
+    captured = {}
+
+    class _FakeWorker:
+        def submit(self, job_spec: dict) -> dict:
+            captured.update(job_spec)
+            return {
+                "ok": True,
+                "stdout": 'log line\nCH_TRAIN_RESULT:{"status":"completed","loss_history":[1.5,1.1],"sample_rate":48000}\n',
+            }
+
+    script = tmp_path / "colab_train.py"
+    script.write_text("print('hi')\n", encoding="utf-8")
+    fn = build_colab_a100_trainer_fn(script, _worker=_FakeWorker())
+    out = fn({"character_id": "nina", "variant": "hifigan_klm49_48k", "sample_rate": 48000})
+    assert out["status"] == "completed"
+    assert out["loss_history"] == [1.5, 1.1]
+    assert captured["gpu_type"] == "A100"
+    assert captured["mount_drive"] is True
+    assert captured["exec_file"] == str(script)
+
+
 def test_no_heavy_top_level_imports():
     code = (
         "import sys; "

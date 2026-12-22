@@ -207,6 +207,67 @@ def _apply_parselmouth_formant(y: Any, sr: int, ratio: float) -> Any:
     return np.stack([_shift_mono(arr[:, ch]) for ch in range(arr.shape[1])], axis=1).astype(np.float32)
 
 
+def _make_local_soulx_svc_runner(soulx_dir: Path, model_svc: Path) -> Callable[[Path, Path, str], Path]:
+    """构建本地 SoulX-Singer-SVC CLI 救火回调（按需提取 F0 并调用 cli.inference_svc）。"""
+    import os
+    import shutil
+    import subprocess
+    import sys
+
+    def _runner(in_wav: Path, out_wav: Path, _lang: str) -> Path:
+        import numpy as np
+        import soundfile as sf
+        from ..utils.f0 import extract_f0_contour
+
+        work_dir = out_wav.parent / f"_soulx_{out_wav.stem}"
+        work_dir.mkdir(parents=True, exist_ok=True)
+        y, sr = sf.read(str(in_wav), dtype="float32")
+        mono = y.mean(axis=1) if y.ndim > 1 else y
+        f0_hz, _conf, _ = extract_f0_contour(mono, sr=int(sr), hop_length=256, target_sr=24000)
+        f0_path = work_dir / "target_f0.npy"
+        np.save(str(f0_path), np.asarray(f0_hz, dtype=np.float32))
+
+        prompt_wav = soulx_dir / "example" / "audio" / "zh_prompt.mp3"
+        prompt_f0 = soulx_dir / "example" / "audio" / "zh_prompt_f0.npy"
+        if not prompt_wav.is_file() or not prompt_f0.is_file():
+            prompt_wav = in_wav
+            prompt_f0 = f0_path
+
+        env = os.environ.copy()
+        env["PYTHONPATH"] = f"{soulx_dir}{os.pathsep}{env.get('PYTHONPATH', '')}"
+        cmd = [
+            sys.executable,
+            "-m",
+            "cli.inference_svc",
+            "--device",
+            "cuda",
+            "--model_path",
+            str(model_svc),
+            "--config",
+            str(soulx_dir / "soulxsinger" / "config" / "soulxsinger.yaml"),
+            "--prompt_wav_path",
+            str(prompt_wav),
+            "--target_wav_path",
+            str(in_wav),
+            "--prompt_f0_path",
+            str(prompt_f0),
+            "--target_f0_path",
+            str(f0_path),
+            "--save_dir",
+            str(work_dir),
+            "--auto_shift",
+            "--fp16",
+        ]
+        subprocess.run(cmd, cwd=str(soulx_dir), env=env, check=True)
+        gen = work_dir / "generated.wav"
+        if not gen.is_file():
+            raise RuntimeError(f"SoulX-Singer-SVC 未生成 {gen}")
+        shutil.copy2(str(gen), str(out_wav))
+        return out_wav
+
+    return _runner
+
+
 def preprocess_source_phrase(
     input_wav: Path,
     output_wav: Path,
@@ -288,10 +349,17 @@ def preprocess_source_phrase(
             soulx_skipped_ja = True
         else:
             if _soulx_fn is None:
-                raise FileNotFoundError(
-                    "未检测到本地 SoulX-Singer 权重或 [backends].soulx_dir，且未注入 _soulx_fn。"
-                    "请配置 SoulX-Singer 或仅对需要救火的句子注入执行回调。"
-                )
+                from ..schema.config import get_config
+
+                cfg = get_config()
+                soulx_dir = cfg._resolve_path(cfg.backends.soulx_dir) if cfg.backends.soulx_dir else None
+                model_svc = (soulx_dir / "pretrained_models" / "SoulX-Singer" / "model-svc.pt") if soulx_dir else None
+                if soulx_dir is None or model_svc is None or not model_svc.is_file():
+                    raise FileNotFoundError(
+                        "未检测到本地 SoulX-Singer 权重或 [backends].soulx_dir，且未注入 _soulx_fn。"
+                        "请配置 SoulX-Singer 或仅对需要救火的句子注入执行回调。"
+                    )
+                _soulx_fn = _make_local_soulx_svc_runner(soulx_dir, model_svc)
             soulx_tmp = out_path.with_suffix(".soulx_tmp.wav")
             res = _soulx_fn(out_path, soulx_tmp, lang_val)
             res_path = Path(res) if res is not None else soulx_tmp
