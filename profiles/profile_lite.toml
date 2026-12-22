@@ -1,0 +1,17 @@
+# CoverHarness v2.0 Lite Profile (Local Single-GPU / Zero Cloud / Zero API)
+
+[runtime]
+train_and_separate = "local_4060"
+batch_convert      = "local_4060"
+quick_heal_and_mix = "local_4060"
+isolate_cache      = true
+cuda_visible_devices = "0"
+cuda_memory_fraction = 0.85
+
+[judge]
+mode = "noop"  # Optional: "subagent_handoff" | "api_audio"
+
+[training]
+clean_primary  = "refinegan_klm50_44k"
+clean_fallback = "hifigan_klm49_48k"
+belt_engine    = "seed_vc"

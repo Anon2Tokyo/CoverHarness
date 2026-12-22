@@ -1,0 +1,19 @@
+# CoverHarness v2.0 Pro Profile (Local RTX 4060 + Colab L4/A100 + Subagent Blind Judge)
+
+[runtime]
+train_and_separate = "colab_a100"     # Automatic training + multi-model separation
+batch_convert      = "colab_l4"       # Multi-seed batch drawing (6-10 seeds)
+quick_heal_and_mix = "local_4060"     # Single-phrase quick heal + local VST3 mix
+isolate_cache      = true
+cuda_visible_devices = "0"
+cuda_memory_fraction = 0.85
+proxy_url          = "http://127.0.0.1:7897"
+colab_drive_root   = "/content/drive/MyDrive/CoverHarness"
+
+[judge]
+mode = "subagent_handoff"             # Optional: "api_audio" | "noop"
+
+[training]
+clean_primary  = "refinegan_klm50_44k"
+clean_fallback = "hifigan_klm49_48k"  # Auto fallback on NaN / loss explosion
+belt_engine    = "yingmusic_svc"
