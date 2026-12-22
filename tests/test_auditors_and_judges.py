@@ -225,7 +225,7 @@ def test_similarity_auditor_backend_selection_and_fallback(tmp_path: Path, monke
 
 
 def test_mix_auditor_demotes_ltas_tilt_delta(tmp_path: Path):
-    from coverharness.env import resolve_ffmpeg
+    from coverharness.utils.audio import resolve_ffmpeg
 
     sr = 44100
     dur = 2.0

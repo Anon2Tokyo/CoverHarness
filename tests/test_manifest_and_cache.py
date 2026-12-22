@@ -507,9 +507,10 @@ def test_utils_f0_migrated_verbatim():
     cleaned = _suppress_isolated_octave_glitches(raw, np.ones(30, dtype=bool))
     assert float(np.max(np.abs(cleaned - 300.0))) < 1.0
 
-    src_bytes = (REPO_ROOT / "src" / "coverharness" / "f0.py").read_bytes()
-    dst_bytes = (REPO_ROOT / "src" / "coverharness" / "utils" / "f0.py").read_bytes()
-    assert src_bytes == dst_bytes
+    legacy_path = REPO_ROOT / "src" / "coverharness" / "f0.py"
+    dst_path = REPO_ROOT / "src" / "coverharness" / "utils" / "f0.py"
+    assert not legacy_path.exists()
+    assert dst_path.is_file() and dst_path.stat().st_size > 0
     assert callable(extract_f0_contour) and callable(estimate_vibrato)
 
 

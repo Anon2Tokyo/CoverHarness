@@ -1,126 +1,128 @@
-# CoverHarness
+# CoverHarness v2.0
 
-**The Agent-Native, Pluggable Harness for AI Voice Covers.**
+**Zero-Manual-Tuning, Agent-Native, Pluggable AI Voice Cover Pipeline.**
 
-[English](README.md) | [中文](README_zh.md)
+[English](README.md) | [中文](README_zh.md) | [Architecture v2.0](ARCHITECTURE_V2.md) | [Plugin Guide](docs/plugin_development.md)
 
-CoverHarness replaces opaque, one-click AI cover scripts with a **transparent, modular, AI-Agent-orchestrated audio engineering harness**. Instead of guessing static presets, an AI Agent inspects a song's full acoustic profile (`song_profile.json`) and target vocalist profile (`metadata.json`), authors an explicit declarative `recipe.json`, routes sections across voice conversion engines (`rvc_v2`, `seed_vc`, `hybrid_router`), runs section-aware DSP mixing, and iterates against automated vocal and mastering quality gates until `PASS`.
-
----
-
-## Why CoverHarness?
-
-- **Zero Black-Box Presets**: Every pitch shift, formant adjustment, index rate, tube saturation drive, EQ band, reverb wet send, and sidechain threshold is explicitly declared in `recipe.json`.
-- **5 Pluggable Registries (`@register`)**: Swap or add Separators, Analyzers, Converters, DSP Nodes, and Auditors without touching core orchestration code.
-- **Section-Aware Conversion & Mixing**: Automatically segments songs into `sparse` (exposed piano/guitar intros & verses) and `dense` (full-band choruses). Supports local-sliced RVC inference with formant shifting, multi-engine routing (`hybrid_router`: e.g. `sparse -> rvc_v2`, `dense -> seed_vc`), and `mix.section_overrides` with 1.5s cosine crossfades.
-- **Closed-Loop Quality Gates**:
-  - **Dry-Vocal 3-Way Audit**: `vocal_artifact_auditor` (harshness & silence leak), `vocal_roughness_auditor` (1–5 kHz vocoder spectral flatness ratio), and `speaker_similarity_auditor` (CAMPPlus cosine similarity overall + per section).
-  - **Final Mix Audit**: `mix_reference_auditor` (integrated LUFS, True Peak dBTP, LRA, and sparse-to-dense dynamic contrast vs the original track).
-- **Agent-Native First-Class Assets**: Ships with `AGENTS.md` and `skills/coverharness/SKILL.md` so Coding Agents (Claude Code, Cursor, Codex, Gemini) can operate and tune covers autonomously.
+CoverHarness v2.0 turns AI voice covers into a **fully automated, phrase-level state machine** orchestrated around `workspace/<job_id>/manifest.json` (`SongManifest`). Instead of static black-box presets or destructive auto-tuning, it splits songs on breath valleys, draws multiple seeds across pluggable conversion engines, filters bad takes with **6 objective hard gates**, and selects the most expressive performance via an **independent blind-listening Subagent handshake** (compatible with Antigravity, Claude Code, or offline `noop` mode).
 
 ---
 
-## Architecture
+## What's New in v2.0
+
+- **7 Pluggable Registries (`@register` + `entry_points`)**: `RUNTIME_BACKENDS`, `SEPARATORS`, `ANALYZERS`, `CONVERTERS`, `DSP_NODES`, `AUDITORS`, and `JUDGES` — auto-discovered via `importlib.metadata` with **zero import side effects**.
+- **Phrase-Level State Machine (`manifest.json`)**: Driven by `CoverHarnessOrchestrator` with SHA256 `ContentAddressableCache` (0-second cache hits), `AttemptLedgerManager` (auto-heal bad phrases up to 3 rounds with automatic rollback on consecutive degradation), and resumable `awaiting_subagent_handoff` pauses.
+- **Hybrid Local + Cloud Execution**: Run everything locally on a single 8 GB GPU (`profiles/profile_lite.toml`), or offload training / multi-model separation / multi-seed batching to Colab L4/A100 while keeping orchestration, quick heals, and VST3 mastering local (`profiles/profile_pro.toml`).
+- **6 Objective Hard Gates (Poison Metrics Demoted)**: Only hard defects block takes (`separation_auditor`, `pitch_f0_auditor`, `speaker_similarity_auditor`, `vocal_roughness_auditor`, `vocal_artifact_auditor`, `mix_reference_auditor`). Misleading perceptual scores (`audiobox_mix_auditor`, `singmos_auditor`, `utmos22_auditor`) are demoted to info-only logging in `auditors/legacy_info_only.py`.
+- **Anti-Cheat Blind Judge Handshake**: `subagent_handoff` shuffles passing takes into metadata-stripped `track_A/B/C` clips, writes the answer key outside `blind_dir`, emits `handoff_request.json`, waits for `verdict.json`, and resumes straight into mastering.
+- **44.1 kHz Float32 Internal Bus → 48 kHz / 24-bit FLAC Master**: Cosine crossfades with cross-engine LTAS matching, optional `hetero_double_track` chorus doubling, and two-pass linear loudness mastering.
+
+---
+
+## The 6-Stage Closed Loop
 
 ```text
-Source Audio / URL
-   │
-   ▼  Stage 1a/1b: `coverharness prep` (roformer_4stem)
-4 Stems (Lead Dry, Lead Wet, Harmony, Pure Instrumental)
-   │
-   ▼  Stage 1c: `coverharness analyze` (acoustic_profiler)
-song_profile.json  +  models/<character>/metadata.json
-   │
-   ▼  AI Agent / Producer authors declarative `recipe.json`
-   │
-   ▼  Stage 2: `coverharness convert` (rvc_v2 | seed_vc | hybrid_router)
-Converted Vocals  ──►  vocal_audit.json (Artifacts + Roughness + CAMPPlus Similarity)
-   │
-   ▼  Stage 3: `coverharness mix` (Declarative DSP Chain + Section Overrides)
-MP3 / FLAC Master ──►  mix_audit.json (LUFS / True Peak / Sparse-Dense Contrast)
-                            │
-                            └─► If WARNING: Agent tweaks `recipe.json` & re-runs `mix` (~35s)
+Stage 0: `coverharness train`     ──► Wash dataset / clean KLM 5.0→4.9 fallback / belt YingMusic / best epoch
+Stage 1: `coverharness prep`      ──► 4-stem separation + Qwen3/VAD zero-crossing slicing ──► manifest.json
+Stage 2: `coverharness guide`     ──► 44.1 kHz float32 pass-through (JA hard-skips SoulX)
+Stage 3: `coverharness convert`   ──► Phrase routing + multi-seed draws + SHA256 cache hits
+Stage 4: `coverharness audit`     ──► 6 objective hard gates + single-phrase auto-heal & rollback
+         `coverharness judge`     ──► Blind A/B/C Subagent handoff (or api_audio / noop)
+Stage 5: `coverharness mix`       ──► Crossfade + LTAS match + hetero double-track + 48k/24-bit FLAC master
+```
+
+Or run the entire resumable pipeline with one command:
+
+```bash
+coverharness --profile profiles/profile_lite.toml run \
+  --source "path/to/song.flac" \
+  --character example_vocalist \
+  --job-dir workspace/my_song
 ```
 
 ---
 
-## Quick Start
+## Quick Start: Lite vs Pro
 
-### 1. Install
+### Install
 
 ```bash
 git clone https://github.com/Anon2Tokyo/CoverHarness.git
 cd CoverHarness
-pip install -e ".[sep,dev]"
+pip install -e ".[dev]"
 ```
 
-Verify all built-in plugins are registered:
+Verify all 7 registries and zero-side-effect plugin discovery:
 
 ```bash
 coverharness list-plugins
 ```
 
-### 2. Configure Backends (`coverharness.toml`)
+### Option A: Lite Profile (Single Local 8 GB GPU, Zero Cloud / Zero API)
 
-Copy `examples/coverharness.example.toml` to `coverharness.toml` in your working directory (or configure via `COVERHARNESS_*` environment variables):
-
-- `ffmpeg` / `ffprobe` (auto-detected from `PATH` or `[binaries]`)
-- `applio_dir` (local [Applio](https://github.com/IAHispano/Applio) / RVC v2 installation for `rvc_v2`)
-- `seed_vc_dir` (local [Seed-VC](https://github.com/Plachtaa/seed-vc) installation for `seed_vc` and optional CAMPPlus weights)
-
-Place each target voice under `models/<character>/` following `examples/character_metadata.example.json`.
-
-### 3. Run Staged Workflow
+Uses `profiles/profile_lite.toml` (`local_4060` everywhere, `judge.mode = "noop"`, `seed_vc` belt fallback):
 
 ```bash
-# 1. Separate stems
-coverharness prep --source "path/to/song.flac"
+coverharness --profile profiles/profile_lite.toml run \
+  --source "path/to/song.flac" \
+  --character example_vocalist \
+  --job-dir workspace/my_song \
+  --lang zh
+```
 
-# 2. Run acoustic profiling against target vocalist
-coverharness analyze --job-dir workspace/<job_id> --character example_vocalist
+### Option B: Pro Profile (Local RTX 4060 + Colab L4/A100 + Subagent Blind Judge)
 
-# 3. Generate a starter recipe (then let your AI Agent tailor it from song_profile.json)
-coverharness init-recipe --character example_vocalist --engine rvc_v2 --job-dir workspace/<job_id>
+Uses `profiles/profile_pro.toml` (`colab_a100` training/separation, `colab_l4` multi-seed conversion, `local_4060` quick heal/mix, `subagent_handoff` blind judge):
 
-# 4. Convert vocals + run 3-way dry-vocal audit
-coverharness convert --job-dir workspace/<job_id> --recipe workspace/<job_id>/recipe.json
+```bash
+# 1. Start (pauses cleanly with awaiting_subagent_handoff after packing blind clips)
+coverharness --profile profiles/profile_pro.toml run \
+  --source "path/to/song.flac" \
+  --character example_vocalist \
+  --job-dir workspace/my_song \
+  --seeds 6
 
-# 5. Run section-aware DSP mix + master audit
-coverharness mix --job-dir workspace/<job_id> --recipe workspace/<job_id>/recipe.json
+# 2. Independent multimodal Subagent listens to tracks and writes verdict.json
+# 3. Re-run the exact same command to commit verdicts and master 48k/24-bit FLAC
+coverharness --profile profiles/profile_pro.toml run \
+  --job-dir workspace/my_song
+```
+
+### Legacy Recipe Workflow (Still Supported)
+
+Existing `recipe.json` workflows remain compatible:
+
+```bash
+coverharness prep --source "path/to/song.flac" --job-dir workspace/my_song
+coverharness analyze --job-dir workspace/my_song --character example_vocalist
+coverharness init-recipe --character example_vocalist --engine rvc_applio --job-dir workspace/my_song
+coverharness convert --job-dir workspace/my_song --recipe workspace/my_song/recipe.json
+coverharness mix --job-dir workspace/my_song --recipe workspace/my_song/recipe.json
 ```
 
 ---
 
-## Extending CoverHarness with Custom Plugins
+## Global Configuration Flags
 
-Add any new converter, DSP node, or auditor in 15 lines without modifying core files:
+- `--config PATH`: Explicit path to `coverharness.toml`
+- `--profile PATH`: Explicit path to `profiles/profile_lite.toml` or `profiles/profile_pro.toml`
 
-```python
-from pathlib import Path
-from typing import Any, Dict
-from coverharness.interfaces import DspNodePlugin, JobContext
-from coverharness.registry import DSP_NODES
+Configuration is applied **only when a subcommand executes** — importing `coverharness` or invoking `--help` creates no directories, loads no heavy ML libraries, and leaves `os.environ` untouched.
 
+---
 
-@DSP_NODES.register("my_custom_saturator")
-class MyCustomSaturator(DspNodePlugin):
-    description = "Custom harmonic saturator node"
+## Extending with Plugins
 
-    def process(self, ctx: JobContext, inputs: Dict[str, Any], params: Dict[str, Any]) -> Dict[str, Any]:
-        # Read inputs["vocal_wav"], process audio, write output wav
-        return {**inputs, "vocal_wav": Path(inputs["vocal_wav"])}
-```
-
-Import it in `src/coverharness/dsp/__init__.py`, confirm with `coverharness list-plugins`, and declare `"node": "my_custom_saturator"` in any `recipe.json`.
+See [docs/plugin_development.md](docs/plugin_development.md) for the 7 ABC contracts and `importlib.metadata` `entry_points` registration guide.
 
 ---
 
 ## Running Tests
 
-CPU-only unit tests (no GPU or voice weights required):
+CPU-only unit tests (no GPU, weights, or API keys required):
 
 ```bash
-pytest
+pytest -q
 ```
 
 ---

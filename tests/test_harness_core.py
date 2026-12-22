@@ -8,7 +8,7 @@ import soundfile as sf
 
 import coverharness  # noqa: F401 - triggers built-in plugin registration
 from coverharness.interfaces import JobContext
-from coverharness.recipe import build_recipe_template, validate_convert_recipe, validate_mix_recipe
+from coverharness.schema.recipe import build_recipe_template, validate_convert_recipe, validate_mix_recipe
 from coverharness.registry import ANALYZERS, AUDITORS, CONVERTERS, DSP_NODES, SEPARATORS
 
 
@@ -180,7 +180,7 @@ def test_p0_float32_headroom_and_convolution_reverb_ducking(tmp_path: Path):
 
 
 def test_p0_ms_sidechain_glue_and_profiler_metrics(tmp_path: Path):
-    from coverharness.env import resolve_ffmpeg
+    from coverharness.utils.audio import resolve_ffmpeg
 
     ffmpeg_bin, ffprobe_bin = resolve_ffmpeg()
     sr = 44100
@@ -355,7 +355,7 @@ def test_p2_spectral_pocket_vi_matcher_and_separation_auditor(tmp_path: Path):
 
 def test_v22_dsp_and_auditor_bugfixes(tmp_path: Path):
     from coverharness.auditors.separation_auditor import detect_solo_backing_spans
-    from coverharness.env import resolve_ffmpeg
+    from coverharness.utils.audio import resolve_ffmpeg
     from coverharness.separators.roformer_4stem import rescue_solo_backing_spans
 
     sr = 44100
@@ -463,7 +463,7 @@ def test_v22_dsp_and_auditor_bugfixes(tmp_path: Path):
 def test_v23_reverb_passband_norm_linear_master_and_mix_audit(tmp_path: Path):
     import math
     from coverharness.dsp.ir_bank import synthesize_stereo_ir
-    from coverharness.env import resolve_ffmpeg
+    from coverharness.utils.audio import resolve_ffmpeg
 
     sr = 44100
     ffmpeg_bin, ffprobe_bin = resolve_ffmpeg()
@@ -599,7 +599,7 @@ def test_m0_overlapping_section_crossfade_no_boundary_dip():
 
 
 def test_m0_character_schema_normalization_and_example(tmp_path: Path):
-    from coverharness.character import normalize_character_profile
+    from coverharness.schema.character import normalize_character_profile
 
     ex = json.loads((REPO_ROOT / "examples" / "character_metadata.example.json").read_text(encoding="utf-8"))
     assert "vocal_range" in ex and "acoustic_traits" in ex
@@ -702,7 +702,7 @@ def test_m0_cli_audit_subcommand_and_exports(tmp_path: Path):
 
 
 def test_m1_f0_octave_glitch_suppression_and_vibrato():
-    from coverharness.f0 import _suppress_isolated_octave_glitches, estimate_vibrato, extract_f0_contour
+    from coverharness.utils.f0 import _suppress_isolated_octave_glitches, estimate_vibrato, extract_f0_contour
 
     # 1. 孤立八度毛刺抑制
     raw = np.full(30, 300.0, dtype=np.float32)
@@ -799,7 +799,7 @@ def test_m1_panoptic_song_profile_v3(tmp_path: Path):
 
 
 def test_m1_profile_character_and_non_destructive_save(tmp_path: Path):
-    from coverharness.character import profile_character_audio
+    from coverharness.schema.character import profile_character_audio
     from coverharness.cli import build_parser
 
     sr = 44100
@@ -1001,7 +1001,7 @@ def test_m3_drum_preserving_pitch_shift_and_harmony_control(tmp_path: Path):
 
 def test_m4_studio_dsp_upgrades(tmp_path: Path):
     from scipy.signal import butter, sosfilt
-    from coverharness.env import resolve_ffmpeg
+    from coverharness.utils.audio import resolve_ffmpeg
 
     sr = 44100
     ffmpeg_bin, ffprobe_bin = resolve_ffmpeg()
@@ -1111,7 +1111,7 @@ def test_m4_studio_dsp_upgrades(tmp_path: Path):
 
 
 def test_m5_master_guardrails_neural_auditors_and_repair_hints(tmp_path: Path):
-    from coverharness.env import resolve_ffmpeg
+    from coverharness.utils.audio import resolve_ffmpeg
 
     sr = 44100
     ffmpeg_bin, ffprobe_bin = resolve_ffmpeg()
@@ -1491,7 +1491,7 @@ def test_m9_multi_ref_similarity_and_engine_aware_hints(tmp_path: Path):
 
 
 def test_m10_extract_refs_cli_and_four_quadrant_selection(tmp_path: Path):
-    from coverharness.character import extract_character_refs
+    from coverharness.schema.character import extract_character_refs
     from coverharness.cli import build_parser
 
     sr = 44100
@@ -1545,7 +1545,7 @@ def test_m10_extract_refs_cli_and_four_quadrant_selection(tmp_path: Path):
 
 def test_m11_anti_goodhart_guardrails(tmp_path: Path):
     from coverharness.analyzers.features import match_ref_for_acoustic_features
-    from coverharness.recipe import build_recipe_template
+    from coverharness.schema.recipe import build_recipe_template
 
     # 1. M11.1: parallel_vocal_crush 默认安全低通 <= 1600Hz 且不放大 3kHz AI 毛刺区
     tpl = build_recipe_template("nina", engine="seed_vc")
@@ -1592,7 +1592,7 @@ def test_m11_anti_goodhart_guardrails(tmp_path: Path):
 
 
 def test_m12_blind_pack_single_and_ab_modes(tmp_path: Path):
-    from coverharness.blind import pack_blind_audit_clips, select_blind_audit_windows
+    from coverharness.judges.blind_packer import pack_blind_audit_clips, select_blind_audit_windows
     from coverharness.cli import build_parser
 
     sr = 44100
@@ -1897,7 +1897,7 @@ def test_m15_erb_ms_spectral_unmask_and_pitch_auditor_hint(tmp_path: Path):
 
 
 def test_m17_post_dsp_speaker_similarity_and_blind_pack_char_refs(tmp_path: Path):
-    from coverharness.blind import pack_blind_audit_clips
+    from coverharness.judges.blind_packer import pack_blind_audit_clips
     from coverharness.cli import build_parser
 
     sr = 44100
@@ -2072,7 +2072,7 @@ def test_m18_v42_universal_guardrails(tmp_path: Path):
 
 def test_m19_v43_harmony_leak_guard_and_doubler(tmp_path: Path):
     from coverharness.analyzers.features import analyze_harmony_polyphony
-    from coverharness.env import resolve_ffmpeg
+    from coverharness.utils.audio import resolve_ffmpeg
 
     sr = 44100
     dur = 6.0

@@ -1,42 +1,85 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-coverharness/cli.py - V2 分阶段可插拔 CLI 入口（AI Agent 总控专用）
-子命令:
-  - list-plugins : 列出全部已注册插件与可用角色
-  - prep         : Stage 1a/1b 音源获取 + 四轨高精分离 -> job_dir
-  - analyze      : Stage 1c 歌曲全维度声学体检 -> song_profile.json
-  - init-recipe  : 生成结构化 recipe.json 模板供 AI Agent 依据体检报告精调
-  - convert      : Stage 2 按 recipe.json 执行音色转换 + 自动干声质检 vocal_audit.json
-  - mix          : Stage 3 按 recipe.json 执行声明式 DSP 母带链 + 自动成品验收 mix_audit.json
-  - audit        : Stage 4 独立运行干声/成品验收门禁
+coverharness/cli.py - CoverHarness v2.0 统一 CLI 入口
+
+全局参数（仅在子命令实际执行时生效，import 与 --help 零副作用）:
+  --config PATH     指定 coverharness.toml 配置文件
+  --profile PATH    指定 profile_*.toml 预设档
+
+v2.0 子命令:
+  - run             : 全自动状态机主循环（Stage 1→5，支持断点续跑与 Subagent 握手暂停）
+  - prep            : Stage 1 音源获取、四轨分离与可选切句落盘 manifest.json
+  - guide           : Stage 2 源声 44.1kHz 直通预处理（日语硬跳过 SoulX）
+  - convert         : Stage 3 支持 --manifest 批量抽卡或旧 --recipe 全曲转换
+  - audit           : Stage 4a 6 项硬排雷门禁（支持 --manifest 或旧 --stage）
+  - judge           : Stage 4b 主观盲听裁判（--action auto|pack|commit，支持文件握手）
+  - mix             : Stage 5 支持 --manifest 48k24bit 无损母带或旧 --recipe 混音
+  - train           : Stage 0 自动洗数据 / clean KLM 5.0→4.9 回退 / belt YingMusic / epoch 横评
+  - list-plugins    : 列出全部 7 大插件注册表与可用角色
+
+兼容子命令:
+  - analyze | init-recipe | profile-character | extract-refs | blind-pack
 """
 
+from __future__ import annotations
+
+import argparse
 import json
 import time
 import uuid
-import argparse
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from .blind import pack_blind_audit_clips
-from .character import extract_character_refs, list_characters, load_character_profile, profile_character_audio
 from .converters.stitch import apply_convert_span_overrides, build_pitch_schedule, patch_audio_span
-from .env import OUTPUT_DIR, WORKSPACE_DIR, log_banner, resolve_ffmpeg, sanitize_filename
+from .core.orchestrator import CoverHarnessOrchestrator
 from .interfaces import JobContext
-from .recipe import (
+from .judges.blind_packer import pack_blind_audit_clips
+from .registry import (
+    ANALYZERS,
+    AUDITORS,
+    CONVERTERS,
+    DSP_NODES,
+    JUDGES,
+    RUNTIME_BACKENDS,
+    SEPARATORS,
+)
+from .schema.character import (
+    extract_character_refs,
+    list_characters,
+    load_character_profile,
+    profile_character_audio,
+)
+from .schema.config import CoverHarnessConfig, apply_runtime_env, load_config, set_config
+from .schema.manifest import LanguageCode, load_manifest, save_manifest
+from .schema.recipe import (
     build_recipe_template,
     load_recipe,
     save_recipe,
     validate_convert_recipe,
     validate_mix_recipe,
 )
-from .registry import ANALYZERS, AUDITORS, CONVERTERS, DSP_NODES, SEPARATORS
 from .separators.roformer_4stem import acquire_source_audio, build_blended_clean_vocals
+from .utils.audio import log_banner, resolve_ffmpeg, sanitize_filename
 
 
-def _make_ctx(job_dir: Path, character: Optional[str] = None, song_title: str = "") -> JobContext:
-    ffmpeg_bin, ffprobe_bin = resolve_ffmpeg()
+def _activate_config(args: argparse.Namespace) -> CoverHarnessConfig:
+    """仅在命令真正执行时加载配置并应用运行时环境副作用。"""
+    cfg_path = Path(args.config) if getattr(args, "config", None) else None
+    prof_path = Path(args.profile) if getattr(args, "profile", None) else None
+    cfg = load_config(config_path=cfg_path, profile_path=prof_path)
+    set_config(cfg)
+    apply_runtime_env(cfg)
+    return cfg
+
+
+def _make_ctx(
+    job_dir: Path,
+    character: Optional[str] = None,
+    song_title: str = "",
+    config: Optional[CoverHarnessConfig] = None,
+) -> JobContext:
+    ffmpeg_bin, ffprobe_bin = resolve_ffmpeg(config)
     job_dir = job_dir.expanduser().resolve()
     job_dir.mkdir(parents=True, exist_ok=True)
     meta_file = job_dir / "job_meta.json"
@@ -55,6 +98,7 @@ def _make_ctx(job_dir: Path, character: Optional[str] = None, song_title: str = 
         character=char,
         song_title=title,
         metadata=meta,
+        config=config,
     )
 
 
@@ -70,27 +114,108 @@ def _save_job_meta(ctx: JobContext) -> None:
     )
 
 
-def cmd_list_plugins(_args: argparse.Namespace) -> None:
+def _resolve_manifest_path(args: argparse.Namespace) -> Path:
+    if getattr(args, "manifest", None):
+        return Path(args.manifest).expanduser().resolve()
+    if getattr(args, "job_dir", None):
+        return (Path(args.job_dir).expanduser().resolve() / "manifest.json")
+    raise ValueError("必须提供 --manifest 或 --job-dir")
+
+
+def _load_lyrics_text(args: argparse.Namespace) -> str:
+    if getattr(args, "lyrics_file", None):
+        return Path(args.lyrics_file).expanduser().read_text(encoding="utf-8")
+    return str(getattr(args, "lyrics", "") or "")
+
+
+def cmd_list_plugins(args: argparse.Namespace) -> None:
+    cfg = _activate_config(args)
+    models_dir = cfg._resolve_path(cfg.paths.models_dir)
     info = {
-        "characters": list_characters(),
+        "characters": list_characters(models_dir=models_dir),
+        "runtime_backends": RUNTIME_BACKENDS.describe_all(),
         "separators": SEPARATORS.describe_all(),
         "analyzers": ANALYZERS.describe_all(),
         "converters": CONVERTERS.describe_all(),
         "dsp_nodes": DSP_NODES.describe_all(),
         "auditors": AUDITORS.describe_all(),
+        "judges": JUDGES.describe_all(),
     }
     print(json.dumps(info, ensure_ascii=False, indent=2))
 
 
-def cmd_prep(args: argparse.Namespace) -> None:
-    source = " ".join(args.source).strip()
+def cmd_run(args: argparse.Namespace) -> None:
+    cfg = _activate_config(args)
+    ws_dir = cfg._resolve_path(cfg.paths.workspace_dir)
     if args.job_dir:
-        job_dir = Path(args.job_dir)
+        job_dir = Path(args.job_dir).expanduser().resolve()
     else:
         tag = f"job_{int(time.time())}_{uuid.uuid4().hex[:6]}"
-        job_dir = WORKSPACE_DIR / tag
+        job_dir = ws_dir / tag
 
-    ctx = _make_ctx(job_dir)
+    source = " ".join(args.source).strip() if args.source else None
+    orch = CoverHarnessOrchestrator(config=cfg, job_dir=job_dir)
+    lang = LanguageCode(str(args.lang).strip().lower())
+    out_flac = Path(args.output).expanduser().resolve() if args.output else None
+    res = orch.run_all(
+        source=source,
+        character_id=args.character,
+        lyrics=_load_lyrics_text(args),
+        separator_name=args.separator,
+        lang=lang,
+        global_pitch=int(args.global_pitch),
+        formant_shift_ratio=float(args.formant_shift_ratio),
+        force_soulx=bool(args.force_soulx),
+        seeds_per_phrase=int(args.seeds),
+        song_style=str(args.song_style),
+        judge_mode=args.judge_mode,
+        output_flac=out_flac,
+        lossless_48k24=not bool(args.no_48k24),
+    )
+    print(json.dumps(res, ensure_ascii=False, indent=2))
+
+
+def cmd_prep(args: argparse.Namespace) -> None:
+    cfg = _activate_config(args)
+    ws_dir = cfg._resolve_path(cfg.paths.workspace_dir)
+    source = " ".join(args.source).strip()
+    if args.job_dir:
+        job_dir = Path(args.job_dir).expanduser().resolve()
+    else:
+        tag = f"job_{int(time.time())}_{uuid.uuid4().hex[:6]}"
+        job_dir = ws_dir / tag
+
+    if args.character and bool(getattr(args, "emit_manifest", True)):
+        orch = CoverHarnessOrchestrator(config=cfg, job_dir=job_dir)
+        lang = LanguageCode(str(args.lang).strip().lower())
+        manifest = orch.run_prep(
+            source=source,
+            character_id=args.character,
+            lyrics=_load_lyrics_text(args),
+            separator_name=args.separator,
+            lang=lang,
+            global_pitch=int(args.global_pitch),
+            preview=bool(args.preview),
+            dereverb_blend=float(args.dereverb_blend),
+            dereverb_echo=bool(getattr(args, "dereverb_echo", False)),
+            debleed_inst=bool(getattr(args, "debleed_inst", False)),
+            extract_aspiration=bool(getattr(args, "extract_aspiration", False)),
+        )
+        print(
+            json.dumps(
+                {
+                    "status": "completed",
+                    "job_dir": str(job_dir),
+                    "manifest_path": str(orch.manifest_path),
+                    "phrase_count": len(manifest.phrases),
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return
+
+    ctx = _make_ctx(job_dir, character=args.character, config=cfg)
     acquire_source_audio(source=source, ctx=ctx, preview=args.preview)
     sep = SEPARATORS.create(args.separator)
     sep.separate(
@@ -107,19 +232,42 @@ def cmd_prep(args: argparse.Namespace) -> None:
     sep_audit_path.write_text(json.dumps(sep_rep, ensure_ascii=False, indent=2), encoding="utf-8")
     ctx.metadata["separation_audit"] = sep_rep
     _save_job_meta(ctx)
-    status_str = "PASS ✓" if sep_rep.get("passed", True) else f"WARNING ({len(sep_rep.get('warnings', []))} 条)"
+    status_str = "PASS" if sep_rep.get("passed", True) else f"WARNING ({len(sep_rep.get('warnings', []))} 条)"
     print(f"[*] 分轨质检 ({status_str}) -> {sep_audit_path.name}")
     for w in sep_rep.get("warnings", []):
         print(f"    [!] {w}")
-    print(f"\n[✓] Stage 1 (prep) 完成 | job_dir = {ctx.job_dir}")
+    print(f"\n[OK] Stage 1 (prep) 完成 | job_dir = {ctx.job_dir}")
+
+
+def cmd_guide(args: argparse.Namespace) -> None:
+    cfg = _activate_config(args)
+    manifest_path = _resolve_manifest_path(args)
+    manifest = load_manifest(manifest_path)
+    orch = CoverHarnessOrchestrator(config=cfg, job_dir=manifest_path.parent)
+    manifest = orch.run_guide(
+        manifest,
+        formant_shift_ratio=float(args.formant_shift_ratio),
+        force_soulx=bool(args.force_soulx),
+    )
+    print(
+        json.dumps(
+            {
+                "status": "completed",
+                "manifest_path": str(manifest_path),
+                "phrase_count": len(manifest.phrases),
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+    )
 
 
 def cmd_analyze(args: argparse.Namespace) -> None:
-    ctx = _make_ctx(Path(args.job_dir), character=args.character)
+    cfg = _activate_config(args)
+    ctx = _make_ctx(Path(args.job_dir), character=args.character, config=cfg)
     char_profile = load_character_profile(args.character) if args.character else None
 
     plugin_names = [p.strip() for p in args.analyzers.split(",") if p.strip()]
-    # 合并分轨质检与音源质量体检，让 AI Agent 读取 song_profile.json 一份文件即可总览全局
     sep_audit = ctx.metadata.get("separation_audit")
     sep_audit_file = ctx.job_dir / "separation_audit.json"
     if sep_audit is None and sep_audit_file.is_file():
@@ -158,7 +306,6 @@ def cmd_analyze(args: argparse.Namespace) -> None:
         res = analyzer.analyze(ctx, character_profile=char_profile)
         merged.update(res)
 
-    # 若角色已完成声学建档，自动计算角色 vs 原唱声学差异并给出各段落推荐 ref_key 提示
     char_ap = (char_profile or {}).get("acoustic_profile")
     if isinstance(char_ap, dict) and char_ap.get("measured"):
         song_eff = (merged.get("effort_profile") or {}).get("overall") or {}
@@ -210,18 +357,20 @@ def cmd_analyze(args: argparse.Namespace) -> None:
     ctx.song_profile_path.write_text(json.dumps(merged, ensure_ascii=False, indent=2), encoding="utf-8")
     _save_job_meta(ctx)
     log_banner("Stage 1c [歌曲全维度声学体检完成]")
-    print(f"[✓] 体检报告已写入: {ctx.song_profile_path}")
+    print(f"[OK] 体检报告已写入: {ctx.song_profile_path}")
     print(json.dumps(merged, ensure_ascii=False, indent=2))
 
 
 def cmd_init_recipe(args: argparse.Namespace) -> None:
+    _activate_config(args)
     tpl = build_recipe_template(character=args.character, engine=args.engine)
     out = Path(args.out) if args.out else (Path(args.job_dir) / "recipe.json")
     save_recipe(tpl, out)
-    print(f"[✓] Recipe 模板已生成: {out}")
+    print(f"[OK] Recipe 模板已生成: {out}")
 
 
 def cmd_profile_character(args: argparse.Namespace) -> None:
+    _activate_config(args)
     char_dir = Path(args.char_dir) if args.char_dir else None
     ap = profile_character_audio(character=args.character, char_dir=char_dir, save=not args.dry_run)
     log_banner(f"角色声学建档完成: {args.character} ({'dry-run' if args.dry_run else '已写入 metadata.json'})")
@@ -229,6 +378,7 @@ def cmd_profile_character(args: argparse.Namespace) -> None:
 
 
 def cmd_extract_refs(args: argparse.Namespace) -> None:
+    _activate_config(args)
     char_dir = Path(args.char_dir) if args.char_dir else None
     res = extract_character_refs(
         character=args.character,
@@ -284,23 +434,50 @@ def _run_vocal_audits(
 
 
 def cmd_convert(args: argparse.Namespace) -> None:
+    cfg = _activate_config(args)
+
+    # v2.0 Manifest 批量抽卡路径
+    if args.manifest:
+        manifest_path = Path(args.manifest).expanduser().resolve()
+        manifest = load_manifest(manifest_path)
+        orch = CoverHarnessOrchestrator(config=cfg, job_dir=manifest_path.parent)
+        manifest = orch.run_convert(
+            manifest,
+            seeds_per_phrase=int(args.seeds),
+            song_style=str(args.song_style),
+        )
+        print(
+            json.dumps(
+                {
+                    "status": "completed",
+                    "manifest_path": str(manifest_path),
+                    "phrase_count": len(manifest.phrases),
+                    "candidate_count": sum(len(p.candidates) for p in manifest.phrases),
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return
+
+    if not args.job_dir or not args.recipe:
+        raise ValueError("convert 子命令必须提供 --manifest 或 (--job-dir 与 --recipe)")
+
     recipe = load_recipe(Path(args.recipe))
     validate_convert_recipe(recipe)
     character = recipe["character"]
-    ctx = _make_ctx(Path(args.job_dir), character=character, song_title=recipe.get("song_title", ""))
+    ctx = _make_ctx(Path(args.job_dir), character=character, song_title=recipe.get("song_title", ""), config=cfg)
     char_profile = load_character_profile(character)
 
     conv_cfg = recipe["convert"]
     engine_name = conv_cfg["engine"]
     converter = CONVERTERS.create(engine_name)
 
-    # 读取 song_profile.json 中的段落划分以支持 section_overrides
     sections: Optional[List[Dict[str, Any]]] = None
     if ctx.song_profile_path.is_file():
         prof = json.loads(ctx.song_profile_path.read_text(encoding="utf-8"))
         sections = prof.get("structure", {}).get("sections")
 
-    # 按 recipe.convert.dereverb_blend 与可选前级门限动态合成输入干声（默认关闭硬门限以保留完整气声）
     dereverb_blend = float(conv_cfg.get("dereverb_blend", 0.85))
     pre_gate_enabled = bool(conv_cfg.get("pre_gate_enabled", False))
     pre_gate_threshold = float(conv_cfg.get("pre_gate_threshold", 0.015))
@@ -326,7 +503,6 @@ def cmd_convert(args: argparse.Namespace) -> None:
         sections=sections,
     )
 
-    # 时间戳外科手术局部修补（支持同引擎调参或跨引擎补救）
     if conv_cfg.get("span_overrides"):
         apply_convert_span_overrides(
             ctx=ctx,
@@ -364,7 +540,7 @@ def cmd_convert(args: argparse.Namespace) -> None:
         engine=engine_name,
         convert_cfg=conv_cfg,
     )
-    log_banner(f"Stage 2 干声质检结果: {'PASS ✓' if audit_summary['passed'] else 'WARNING !'}")
+    log_banner(f"Stage 2 干声质检结果: {'PASS' if audit_summary['passed'] else 'WARNING !'}")
     print(json.dumps(audit_summary, ensure_ascii=False, indent=2))
 
 
@@ -457,10 +633,31 @@ def _crossfade_vocal_sections(
 
 
 def cmd_mix(args: argparse.Namespace) -> None:
+    cfg = _activate_config(args)
+
+    # v2.0 Manifest 48k24bit FLAC 母带交付路径
+    if args.manifest:
+        manifest_path = Path(args.manifest).expanduser().resolve()
+        manifest = load_manifest(manifest_path)
+        orch = CoverHarnessOrchestrator(config=cfg, job_dir=manifest_path.parent)
+        out_flac = Path(args.output).expanduser().resolve() if args.output else None
+        summary = orch.run_mix(
+            manifest,
+            output_flac=out_flac,
+            lossless_48k24=not bool(args.no_48k24),
+        )
+        print(json.dumps(summary, ensure_ascii=False, indent=2))
+        return
+
+    if not args.job_dir or not args.recipe:
+        raise ValueError("mix 子命令必须提供 --manifest 或 (--job-dir 与 --recipe)")
+
+    output_dir = cfg._resolve_path(cfg.paths.output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
     recipe = load_recipe(Path(args.recipe))
     validate_mix_recipe(recipe)
     character = recipe["character"]
-    ctx = _make_ctx(Path(args.job_dir), character=character, song_title=recipe.get("song_title", ""))
+    ctx = _make_ctx(Path(args.job_dir), character=character, song_title=recipe.get("song_title", ""), config=cfg)
 
     mix_cfg = recipe["mix"]
     conv_cfg = recipe.get("convert", {})
@@ -468,7 +665,6 @@ def cmd_mix(args: argparse.Namespace) -> None:
     if not vocal_wav.is_file():
         raise FileNotFoundError(f"未找到转换后干声: {vocal_wav}，请先运行 convert 阶段")
 
-    # 声明式和声轨解耦路由（mix.harmony.source: auto | converted | original | none）
     harm_cfg = mix_cfg.get("harmony") or {}
     harm_source = str(harm_cfg.get("source", "auto")).lower()
     harmony_wav: Optional[Path] = None
@@ -498,7 +694,6 @@ def cmd_mix(args: argparse.Namespace) -> None:
 
     log_banner("Stage 3 [声明式 DSP 混音与母带导出]")
 
-    # 1. 顺序执行 recipe.mix.vocal_chain（支持 mix.section_overrides 分段混音 + 1.5s 余弦交叉淡化）
     base_chain_state = _run_vocal_chain(ctx, vocal_wav, mix_cfg["vocal_chain"], step_offset=0)
     base_vocal_out = Path(base_chain_state["vocal_wav"])
     base_dry_out: Optional[Path] = (
@@ -543,7 +738,6 @@ def cmd_mix(args: argparse.Namespace) -> None:
         final_vocal = base_vocal_out
         final_dry_vocal = base_dry_out
 
-    # 1.5 时间戳局部混音覆盖（mix.span_overrides: 针对特定单句微调去齿音/EQ/音量/混响）
     mix_span_overrides = mix_cfg.get("span_overrides") or []
     if mix_span_overrides:
         import soundfile as sf
@@ -581,7 +775,6 @@ def cmd_mix(args: argparse.Namespace) -> None:
         "harmony_wav": harmony_wav,
     }
 
-    # 2. 伴奏无损变调（支持鼓组免疫变调 + 可选原唱和声同步移调）
     balance_cfg = dict(mix_cfg["balance"])
     inst_pitch = int(conv_cfg.get("inst_pitch", 0))
     if inst_pitch != 0:
@@ -592,7 +785,6 @@ def cmd_mix(args: argparse.Namespace) -> None:
             state,
             {"semitones": inst_pitch, "preserve_drums": preserve_drums, "backend": pitch_backend},
         )
-        # 若使用原唱和声轨且开启 pitch_shift_with_inst，对原唱和声做同步移调以匹配新调性
         if (
             harm_source == "original"
             and harmony_wav is not None
@@ -613,7 +805,6 @@ def cmd_mix(args: argparse.Namespace) -> None:
             balance_cfg["harmony_gain_db"] = float(harm_cfg["gain_db"])
         balance_cfg["harmony_cfg"] = harm_cfg
 
-    # 2.5 可选 K-Weighted 分段落 V/I 感知响度对齐
     if balance_cfg.get("vi_match_enabled", False):
         vi_params: Dict[str, Any] = {
             "brightness_offset_db": float(balance_cfg.get("vi_brightness_offset_db", 0.0)),
@@ -629,27 +820,24 @@ def cmd_mix(args: argparse.Namespace) -> None:
             vi_params,
         )
 
-    # 3. 混音节点（支持 multiband_ms / erb_ms / spectral_unmask 28 带 ERB M/S 频谱解掩蔽 或 sidechain_mix 三频侧链）
     if str(balance_cfg.get("sidechain_mode", "")).lower() in ("multiband_ms", "erb_ms", "spectral_unmask"):
         state = DSP_NODES.create("spectral_pocket_mix").process(ctx, state, balance_cfg)
     else:
         state = DSP_NODES.create("sidechain_mix").process(ctx, state, balance_cfg)
 
-    # 4. 两遍线性响度标准化与导出
     master_cfg = mix_cfg["master"]
     title_clean = sanitize_filename(recipe.get("song_title") or ctx.song_title)
     suffix = sanitize_filename(master_cfg.get("output_suffix", "")) if master_cfg.get("output_suffix") else ""
     out_name = f"{title_clean}_{character}" + (f"_{suffix}" if suffix else "") + ".mp3"
-    state["output_mp3"] = Path(args.output).expanduser().resolve() if args.output else (OUTPUT_DIR / out_name)
+    state["output_mp3"] = Path(args.output).expanduser().resolve() if args.output else (output_dir / out_name)
     state = DSP_NODES.create("two_pass_loudnorm").process(ctx, state, master_cfg)
 
     output_mp3 = Path(state["output_mp3"])
     output_flac = state.get("output_flac")
-    print(f"[✓] 成品导出完成: {output_mp3} ({output_mp3.stat().st_size / (1024*1024):.2f} MB)")
+    print(f"[OK] 成品导出完成: {output_mp3} ({output_mp3.stat().st_size / (1024*1024):.2f} MB)")
     if output_flac and Path(output_flac).is_file():
-        print(f"[✓] 无损母带导出: {output_flac} ({Path(output_flac).stat().st_size / (1024*1024):.2f} MB)")
+        print(f"[OK] 无损母带导出: {output_flac} ({Path(output_flac).stat().st_size / (1024*1024):.2f} MB)")
 
-    # 5. 自动触发成品验收门禁（绝不拿 pre_master_wav 冒充最终成品）
     auditor_names = recipe.get("audit", {}).get("mix_auditors", ["mix_reference_auditor"])
     mix_char_profile = None
     try:
@@ -707,15 +895,40 @@ def cmd_mix(args: argparse.Namespace) -> None:
         "reports": reports,
     }
     ctx.mix_audit_path.write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
-    log_banner(f"Stage 4 成品验收结果: {'PASS ✓' if all_passed else 'WARNING !'}")
+    log_banner(f"Stage 4 成品验收结果: {'PASS' if all_passed else 'WARNING !'}")
     print(json.dumps(summary, ensure_ascii=False, indent=2))
 
 
 def cmd_audit(args: argparse.Namespace) -> None:
-    """Stage 4 独立质检子命令：支持按需重跑 prep（分轨）、convert（干声）、mix（成品）或 all 验收。"""
+    """Stage 4 独立质检子命令：支持 --manifest 6 项排雷或旧版 prep/convert/mix/all 验收。"""
+    cfg = _activate_config(args)
+
+    if args.manifest:
+        manifest_path = Path(args.manifest).expanduser().resolve()
+        manifest = load_manifest(manifest_path)
+        orch = CoverHarnessOrchestrator(config=cfg, job_dir=manifest_path.parent)
+        manifest = orch.run_audit_and_heal(manifest)
+        summary = {
+            "status": "completed",
+            "manifest_path": str(manifest_path),
+            "phrases": [
+                {
+                    "phrase_id": p.phrase_id,
+                    "candidate_count": len(p.candidates),
+                    "passed_count": sum(1 for c in p.candidates if c.audit and c.audit.passed),
+                }
+                for p in manifest.phrases
+            ],
+        }
+        print(json.dumps(summary, ensure_ascii=False, indent=2))
+        return
+
+    if not args.job_dir:
+        raise ValueError("audit 子命令必须提供 --manifest 或 --job-dir")
+
     recipe: Optional[Dict[str, Any]] = load_recipe(Path(args.recipe)) if args.recipe else None
     char_name = args.character or (recipe.get("character") if recipe else None)
-    ctx = _make_ctx(Path(args.job_dir), character=char_name)
+    ctx = _make_ctx(Path(args.job_dir), character=char_name, config=cfg)
     char_profile = None
     if ctx.character:
         try:
@@ -823,7 +1036,116 @@ def cmd_audit(args: argparse.Namespace) -> None:
     print(json.dumps(results, ensure_ascii=False, indent=2))
 
 
+def cmd_judge(args: argparse.Namespace) -> None:
+    """Stage 4b 主观盲听裁判子命令：支持 auto | pack | commit 三种握手动作。"""
+    cfg = _activate_config(args)
+    manifest_path = _resolve_manifest_path(args)
+    manifest = load_manifest(manifest_path)
+    action = str(args.action).strip().lower()
+    mode = str(args.mode or cfg.judge.mode or "subagent_handoff").strip().lower()
+    job_dir = manifest_path.parent
+    ctx = _make_ctx(job_dir, character=manifest.character_id, config=cfg)
+
+    target_phrases = [manifest.get_phrase(args.phrase_id)] if args.phrase_id else list(manifest.phrases)
+    target_phrases = [p for p in target_phrases if p is not None]
+    if args.phrase_id and not target_phrases:
+        raise ValueError(f"Manifest 中未找到乐句: {args.phrase_id}")
+
+    if action == "auto":
+        orch = CoverHarnessOrchestrator(config=cfg, job_dir=job_dir)
+        res = orch.run_judge(manifest, judge_mode=mode, judge_params={"audio_format": args.audio_format})
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return
+
+    judge = JUDGES.create("subagent_handoff" if action in ("pack", "commit") else mode)
+    results: List[Dict[str, Any]] = []
+    for phrase in target_phrases:
+        eligible = [c for c in phrase.candidates if c.audit is None or c.audit.passed]
+        if not eligible:
+            continue
+        if action == "pack":
+            blind_dir = Path(args.blind_dir).expanduser().resolve() if args.blind_dir else None
+            packed = judge.pack(
+                ctx=ctx,
+                phrase=phrase,
+                candidates=eligible,
+                audio_format=args.audio_format,
+                blind_dir=blind_dir,
+                bitrate=args.bitrate,
+            )
+            results.append(packed)
+        elif action == "commit":
+            key_path = (
+                Path(args.key).expanduser().resolve()
+                if args.key
+                else (job_dir / "blind_keys" / f"{phrase.phrase_id}_blind_key.json").resolve()
+            )
+            verdict_path = (
+                Path(args.verdict).expanduser().resolve()
+                if args.verdict
+                else (job_dir / "blind_handoff" / phrase.phrase_id / "verdict.json").resolve()
+            )
+            committed = judge.commit(key_path=key_path, verdict_path=verdict_path, phrase=phrase)
+            results.append(committed)
+
+    if action == "commit":
+        save_manifest(manifest, manifest_path)
+
+    print(
+        json.dumps(
+            {
+                "status": "completed",
+                "action": action,
+                "manifest_path": str(manifest_path),
+                "results": results,
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+    )
+
+
+def cmd_train(args: argparse.Namespace) -> None:
+    """Stage 0 全自动角色炼丹编排（wash | clean | belt | select-epoch）。"""
+    from .core.trainer import wash_character_dataset
+
+    cfg = _activate_config(args)
+    action = str(args.action).strip().lower()
+    out_dir = Path(args.output_dir).expanduser().resolve() if args.output_dir else (
+        cfg._resolve_path(cfg.paths.models_dir) / args.character
+    )
+
+    if action == "wash":
+        if not args.raw_dir:
+            raise ValueError("train --action wash 必须提供 --raw-dir")
+        res = wash_character_dataset(
+            raw_dir=Path(args.raw_dir).expanduser().resolve(),
+            out_dir=out_dir,
+            target_sr=int(args.target_sr),
+            min_dur_sec=float(args.min_dur_sec),
+        )
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return
+
+    # 其他训练动作需要 GPU 后端支持
+    runtime_name = cfg.runtime.train_and_separate
+    payload = {
+        "status": "requires_runtime_backend",
+        "action": action,
+        "character": args.character,
+        "runtime_backend": runtime_name,
+        "output_dir": str(out_dir),
+        "training_config": cfg.training.model_dump(),
+        "message": (
+            f"请通过 RUNTIME_BACKENDS.create('{runtime_name}').submit(...) "
+            f"或调用 coverharness.core.trainer 对应函数注入 _train_fn / _eval_fn 执行 {action}。"
+        ),
+    }
+    print(json.dumps(payload, ensure_ascii=False, indent=2))
+
+
 def cmd_blind_pack(args: argparse.Namespace) -> None:
+    _activate_config(args)
     res = pack_blind_audit_clips(
         job_dir=Path(args.job_dir),
         candidate_path=Path(args.candidate),
@@ -842,16 +1164,44 @@ def cmd_blind_pack(args: argparse.Namespace) -> None:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="coverharness",
-        description="V2 可插拔 AI 翻唱流水线（AI Agent 总控 + Recipe 声明式驱动）",
+        description="CoverHarness v2.0 全自动可插拔 AI 翻唱流水线",
     )
+    parser.add_argument("--config", default=None, help="指定 coverharness.toml 配置文件路径")
+    parser.add_argument("--profile", default=None, help="指定 profile_lite.toml / profile_pro.toml 预设档路径")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_list = sub.add_parser("list-plugins", help="列出所有已注册插件与可用角色")
+    # list-plugins
+    p_list = sub.add_parser("list-plugins", help="列出全部 7 大注册表已注册插件与可用角色")
     p_list.set_defaults(func=cmd_list_plugins)
 
-    p_prep = sub.add_parser("prep", help="Stage 1a/1b: 音源获取与四轨高精分离")
+    # run (v2.0 full loop)
+    p_run = sub.add_parser("run", help="运行全自动状态机闭环 (Stage 1→5，支持断点续跑)")
+    p_run.add_argument("--source", nargs="+", default=None, help="首次运行时必填：音源 URL / 本地音频路径")
+    p_run.add_argument("--character", default=None, help="首次运行时必填：目标角色 ID")
+    p_run.add_argument("--job-dir", default=None, help="工作目录（包含 manifest.json 时自动续跑）")
+    p_run.add_argument("--lyrics", default="", help="可选歌词文本")
+    p_run.add_argument("--lyrics-file", default=None, help="可选歌词文件路径")
+    p_run.add_argument("--lang", default="zh", choices=[c.value for c in LanguageCode], help="歌曲语种")
+    p_run.add_argument("--separator", default="roformer_4stem", help="分轨插件名")
+    p_run.add_argument("--global-pitch", type=int, default=0, help="全局移调半音数")
+    p_run.add_argument("--formant-shift-ratio", type=float, default=1.0, help="源声共振峰补偿比")
+    p_run.add_argument("--force-soulx", action="store_true", help="对非日语乐句强制启用 SoulX 洗白")
+    p_run.add_argument("--seeds", type=int, default=2, help="每句每引擎抽卡 Seed 数")
+    p_run.add_argument("--song-style", default="contrast", help="路由曲风 (contrast / rock_high_energy)")
+    p_run.add_argument("--judge-mode", default=None, help="覆盖盲听裁判插件名 (subagent_handoff / api_audio / noop)")
+    p_run.add_argument("--output", default=None, help="自定义输出 FLAC 母带路径")
+    p_run.add_argument("--no-48k24", action="store_true", help="关闭 48kHz/24-bit FLAC 母带重采样")
+    p_run.set_defaults(func=cmd_run)
+
+    # prep
+    p_prep = sub.add_parser("prep", help="Stage 1: 音源获取、四轨分离与可选切句 -> manifest.json")
     p_prep.add_argument("--source", required=True, nargs="+", help="URL / 抖音口令 / 本地音频路径")
     p_prep.add_argument("--job-dir", default=None, help="指定工作目录（省略则自动在 workspace/ 下创建）")
+    p_prep.add_argument("--character", default=None, help="目标角色 ID（提供时自动生成 manifest.json）")
+    p_prep.add_argument("--lyrics", default="", help="可选歌词文本")
+    p_prep.add_argument("--lyrics-file", default=None, help="可选歌词文件路径")
+    p_prep.add_argument("--lang", default="zh", choices=[c.value for c in LanguageCode], help="歌曲语种")
+    p_prep.add_argument("--global-pitch", type=int, default=0, help="全局移调半音数")
     p_prep.add_argument("--separator", default="roformer_4stem", help="分轨插件名（默认 roformer_4stem）")
     p_prep.add_argument("--dereverb-blend", type=float, default=0.85, help="初始去混响融合比例")
     p_prep.add_argument("--dereverb-echo", action="store_true", help="启用去混响+去回声二合一 RoFormer 模型")
@@ -860,63 +1210,110 @@ def build_parser() -> argparse.ArgumentParser:
     p_prep.add_argument("--preview", action="store_true", help="仅截取 45s~75s 30秒片段")
     p_prep.set_defaults(func=cmd_prep)
 
-    p_an = sub.add_parser("analyze", help="Stage 1c: 歌曲全维度声学体检 -> song_profile.json")
+    # guide
+    p_guide = sub.add_parser("guide", help="Stage 2: 源声 44.1kHz 直通预处理（日语硬跳过 SoulX）")
+    p_guide.add_argument("--manifest", default=None, help="manifest.json 路径")
+    p_guide.add_argument("--job-dir", default=None, help="包含 manifest.json 的工作目录")
+    p_guide.add_argument("--formant-shift-ratio", type=float, default=1.0, help="共振峰补偿比")
+    p_guide.add_argument("--force-soulx", action="store_true", help="对非日语乐句强制调用 SoulX-Singer 洗白")
+    p_guide.set_defaults(func=cmd_guide)
+
+    # convert (supports v2.0 --manifest and legacy --recipe)
+    p_conv = sub.add_parser("convert", help="Stage 3: 批量抽卡 (--manifest) 或按旧 recipe.json 转换")
+    p_conv.add_argument("--manifest", default=None, help="v2.0 manifest.json 路径（批量抽卡）")
+    p_conv.add_argument("--seeds", type=int, default=2, help="Manifest 模式下每句每引擎抽卡 Seed 数")
+    p_conv.add_argument("--song-style", default="contrast", help="Manifest 模式曲风路由")
+    p_conv.add_argument("--job-dir", default=None, help="旧版工作目录")
+    p_conv.add_argument("--recipe", default=None, help="旧版 recipe.json 路径")
+    p_conv.set_defaults(func=cmd_convert)
+
+    # audit (supports v2.0 --manifest and legacy --stage)
+    p_aud = sub.add_parser("audit", help="Stage 4a: 6 项硬排雷门禁 (--manifest 或旧版 --stage)")
+    p_aud.add_argument("--manifest", default=None, help="v2.0 manifest.json 路径")
+    p_aud.add_argument("--job-dir", default=None, help="工作目录")
+    p_aud.add_argument("--stage", default="all", choices=["prep", "convert", "mix", "all"], help="旧版质检阶段")
+    p_aud.add_argument("--recipe", default=None, help="可选 recipe.json 路径")
+    p_aud.add_argument("--character", default=None, help="可选角色名")
+    p_aud.add_argument("--mix-path", default=None, help="成品 MP3/FLAC 路径")
+    p_aud.set_defaults(func=cmd_audit)
+
+    # judge (v2.0 Subagent handoff)
+    p_judge = sub.add_parser("judge", help="Stage 4b: 主观盲听优选裁判（auto / pack / commit）")
+    p_judge.add_argument("--manifest", default=None, help="manifest.json 路径")
+    p_judge.add_argument("--job-dir", default=None, help="包含 manifest.json 的工作目录")
+    p_judge.add_argument("--action", default="auto", choices=["auto", "pack", "commit"], help="握手动作")
+    p_judge.add_argument("--mode", default=None, help="裁判插件名 (subagent_handoff / api_audio / noop)")
+    p_judge.add_argument("--phrase-id", default=None, help="仅处理指定 phrase_id")
+    p_judge.add_argument("--blind-dir", default=None, help="pack 动作指定盲听目录")
+    p_judge.add_argument("--key", default=None, help="commit 动作指定 blind_key.json 路径")
+    p_judge.add_argument("--verdict", default=None, help="commit 动作指定 verdict.json 路径")
+    p_judge.add_argument("--audio-format", default="mp3", choices=["mp3", "wav"], help="盲听导出格式")
+    p_judge.add_argument("--bitrate", default="192k", help="盲听 MP3 统一码率")
+    p_judge.set_defaults(func=cmd_judge)
+
+    # mix (supports v2.0 --manifest and legacy --recipe)
+    p_mix = sub.add_parser("mix", help="Stage 5: 48k24bit 母带交付 (--manifest) 或旧版 recipe.json 混音")
+    p_mix.add_argument("--manifest", default=None, help="v2.0 manifest.json 路径")
+    p_mix.add_argument("--no-48k24", action="store_true", help="Manifest 模式下关闭 48kHz/24-bit FLAC 重采样")
+    p_mix.add_argument("--job-dir", default=None, help="旧版工作目录")
+    p_mix.add_argument("--recipe", default=None, help="旧版 recipe.json 路径")
+    p_mix.add_argument("--output", default=None, help="自定义输出 FLAC/MP3 路径")
+    p_mix.set_defaults(func=cmd_mix)
+
+    # train (Stage 0)
+    p_train = sub.add_parser("train", help="Stage 0: 自动洗数据 / clean KLM 5.0→4.9 回退 / belt 微调 / 最优 epoch")
+    p_train.add_argument("--character", required=True, help="目标角色 ID")
+    p_train.add_argument(
+        "--action",
+        default="wash",
+        choices=["wash", "clean", "belt", "select-epoch"],
+        help="炼丹阶段动作",
+    )
+    p_train.add_argument("--raw-dir", default=None, help="原始干声目录（wash 动作必填）")
+    p_train.add_argument("--output-dir", default=None, help="输出目录（默认 models/<character>）")
+    p_train.add_argument("--target-sr", type=int, default=44100, help="清洗后统一采样率")
+    p_train.add_argument("--min-dur-sec", type=float, default=1.5, help="最小保留切片时长（秒）")
+    p_train.set_defaults(func=cmd_train)
+
+    # Legacy compatibility subcommands
+    p_an = sub.add_parser("analyze", help="[兼容] Stage 1c: 歌曲全维度声学体检 -> song_profile.json")
     p_an.add_argument("--job-dir", required=True, help="Stage 1 工作目录")
-    p_an.add_argument("--character", default=None, help="目标角色名（用于计算黄金音域匹配）")
+    p_an.add_argument("--character", default=None, help="目标角色名")
     p_an.add_argument("--analyzers", default="acoustic_profiler", help="逗号分隔的分析器插件列表")
     p_an.set_defaults(func=cmd_analyze)
 
-    p_tpl = sub.add_parser("init-recipe", help="生成一份结构化 recipe.json 模板")
+    p_tpl = sub.add_parser("init-recipe", help="[兼容] 生成一份结构化 recipe.json 模板")
     p_tpl.add_argument("--character", required=True, help="目标角色名")
-    p_tpl.add_argument("--engine", default="rvc_v2", help="转换引擎插件名 (rvc_v2 / seed_vc / hybrid_router)")
+    p_tpl.add_argument("--engine", default="rvc_applio", help="转换引擎插件名")
     p_tpl.add_argument("--job-dir", default=".", help="输出目录")
     p_tpl.add_argument("--out", default=None, help="指定输出路径")
     p_tpl.set_defaults(func=cmd_init_recipe)
 
-    p_pc = sub.add_parser("profile-character", help="自动扫描角色参考干声生成声学画像并写入 metadata.json")
+    p_pc = sub.add_parser("profile-character", help="[兼容] 扫描角色参考干声生成声学画像并写入 metadata.json")
     p_pc.add_argument("--character", required=True, help="目标角色名")
-    p_pc.add_argument("--char-dir", default=None, help="可选自定义角色目录（默认 models/<character>/）")
+    p_pc.add_argument("--char-dir", default=None, help="可选自定义角色目录")
     p_pc.add_argument("--dry-run", action="store_true", help="仅打印建档结果，不写回 metadata.json")
     p_pc.set_defaults(func=cmd_profile_character)
 
-    p_er = sub.add_parser("extract-refs", help="按角色自身 F0×H1-H2 四象限自动切分五档标准参考干声并建档")
+    p_er = sub.add_parser("extract-refs", help="[兼容] 按四象限自动切分角色五档参考干声并建档")
     p_er.add_argument("--character", required=True, help="目标角色名")
-    p_er.add_argument("--input-dir", required=True, help="已分离干声目录（含 clean_vocals.wav）或纯人声音频目录")
-    p_er.add_argument("--char-dir", default=None, help="可选自定义角色输出目录（默认 models/<character>/）")
-    p_er.add_argument("--clip-sec", type=float, default=10.0, help="单条参考干声时长（秒，默认 10.0）")
-    p_er.add_argument("--step-sec", type=float, default=2.0, help="滑窗扫描步长（秒，默认 2.0）")
+    p_er.add_argument("--input-dir", required=True, help="已分离干声目录或纯人声音频目录")
+    p_er.add_argument("--char-dir", default=None, help="可选自定义角色输出目录")
+    p_er.add_argument("--clip-sec", type=float, default=10.0, help="单条参考干声时长（秒）")
+    p_er.add_argument("--step-sec", type=float, default=2.0, help="滑窗扫描步长（秒）")
     p_er.add_argument("--dry-run", action="store_true", help="仅预览筛选结果，不写出文件")
     p_er.set_defaults(func=cmd_extract_refs)
 
-    p_conv = sub.add_parser("convert", help="Stage 2: 按 recipe.json 执行音色转换 + 干声质检")
-    p_conv.add_argument("--job-dir", required=True, help="工作目录")
-    p_conv.add_argument("--recipe", required=True, help="recipe.json 路径")
-    p_conv.set_defaults(func=cmd_convert)
-
-    p_mix = sub.add_parser("mix", help="Stage 3+4: 按 recipe.json 执行声明式母带混音 + 成品验收")
-    p_mix.add_argument("--job-dir", required=True, help="工作目录")
-    p_mix.add_argument("--recipe", required=True, help="recipe.json 路径")
-    p_mix.add_argument("--output", default=None, help="自定义输出 MP3 路径")
-    p_mix.set_defaults(func=cmd_mix)
-
-    p_aud = sub.add_parser("audit", help="Stage 4: 独立运行分轨/干声/成品验收门禁")
-    p_aud.add_argument("--job-dir", required=True, help="工作目录")
-    p_aud.add_argument("--stage", default="all", choices=["prep", "convert", "mix", "all"], help="要执行的质检阶段")
-    p_aud.add_argument("--recipe", default=None, help="可选 recipe.json 路径（用于读取 auditor 列表与目标参数）")
-    p_aud.add_argument("--character", default=None, help="可选角色名（无 recipe 时用于相似度/粗糙度角色护栏）")
-    p_aud.add_argument("--mix-path", default=None, help="成品 MP3/FLAC 路径（stage=mix/all 时可选指定）")
-    p_aud.set_defaults(func=cmd_audit)
-
-    p_bp = sub.add_parser("blind-pack", help="Stage 4b: 导出零元数据脱敏盲听切片（支持单曲盲审与随机 A/B PK）")
-    p_bp.add_argument("--job-dir", required=True, help="工作目录（用于读取 song_profile.json 与 01_input.wav）")
-    p_bp.add_argument("--candidate", required=True, help="新生成的候选成品 MP3/FLAC/WAV 路径")
-    p_bp.add_argument("--baseline", default=None, help="可选基线旧版成品路径（提供时自动随机洗牌为 track_A / track_B）")
-    p_bp.add_argument("--orig", default=None, help="可选原曲参考音频路径（默认自动使用 <job_dir>/01_input.wav）")
-    p_bp.add_argument("--out-dir", default=None, help="可选匿名切片输出目录（默认 <job_dir>/blind_audit_clips）")
-    p_bp.add_argument("--clip-sec", type=float, default=22.0, help="单段盲听切片时长（秒，默认 22.0）")
-    p_bp.add_argument("--bitrate", default="192k", help="统一导出码率（默认 192k，防码率泄露）")
-    p_bp.add_argument("--character", default=None, help="可选目标角色名（默认从 recipe.json / job_meta.json 自动推断以导出本尊参考干声）")
-    p_bp.add_argument("--no-char-refs", action="store_true", help="跳过导出角色本尊参考干声 char_ref_*.mp3")
+    p_bp = sub.add_parser("blind-pack", help="[兼容] 导出零元数据脱敏盲听切片（支持单曲盲审与随机 A/B PK）")
+    p_bp.add_argument("--job-dir", required=True, help="工作目录")
+    p_bp.add_argument("--candidate", required=True, help="新生成的候选成品路径")
+    p_bp.add_argument("--baseline", default=None, help="可选基线旧版成品路径")
+    p_bp.add_argument("--orig", default=None, help="可选原曲参考音频路径")
+    p_bp.add_argument("--out-dir", default=None, help="可选匿名切片输出目录")
+    p_bp.add_argument("--clip-sec", type=float, default=22.0, help="单段盲听切片时长（秒）")
+    p_bp.add_argument("--bitrate", default="192k", help="统一导出码率")
+    p_bp.add_argument("--character", default=None, help="可选目标角色名")
+    p_bp.add_argument("--no-char-refs", action="store_true", help="跳过导出角色本尊参考干声")
     p_bp.set_defaults(func=cmd_blind_pack)
 
     return parser
