@@ -7,10 +7,12 @@ coverharness/analyzers/acoustic_profiler.py - 歌曲全维度声学体检插件 
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from ..character import normalize_character_profile
-from ..f0 import estimate_vibrato, extract_f0_contour
 from ..interfaces import AnalyzerPlugin, JobContext
 from ..registry import ANALYZERS
+from ..schema.character import normalize_character_profile
+from ..schema.manifest import PhraseSegment, SongManifest
+from ..utils.audio import audio_artifact_from_file
+from ..utils.f0 import estimate_vibrato, extract_f0_contour
 from .features import (
     analyze_erb_masking,
     analyze_harmony_polyphony,
@@ -644,3 +646,48 @@ class AcousticProfilerAnalyzer(AnalyzerPlugin):
             "harmony_profile": harmony_profile,
             "reference_master_profile": reference_master_profile,
         }
+
+
+def build_song_manifest_from_profile(
+    ctx: JobContext,
+    profile: Dict[str, Any],
+    phrases: List[PhraseSegment],
+    character_id: str,
+    global_pitch_shift_semitones: Optional[int] = None,
+    job_id: Optional[str] = None,
+) -> SongManifest:
+    """
+    基于声学体检 profile、乐句列表 phrases 与工作区分轨文件构建合法的 SongManifest (schema_version="2.0")。
+    """
+    if not ctx.clean_vocals_wav.is_file():
+        raise FileNotFoundError(f"缺少主唱干声文件 clean_vocals.wav: {ctx.clean_vocals_wav}")
+
+    inst_path = ctx.instrumental_base_wav if ctx.instrumental_base_wav.is_file() else ctx.instrumental_wav
+    if not inst_path.is_file():
+        raise FileNotFoundError(f"缺少纯伴奏文件 instrumental_base.wav / instrumental.wav: {inst_path}")
+
+    stems: Dict[str, Any] = {
+        "lead_dry": audio_artifact_from_file(ctx.clean_vocals_wav),
+        "instrumental": audio_artifact_from_file(inst_path),
+    }
+    if ctx.backing_vocals_wav.is_file():
+        stems["harmony_dry"] = audio_artifact_from_file(ctx.backing_vocals_wav)
+
+    if global_pitch_shift_semitones is None:
+        pitch_profile = profile.get("pitch_profile") if isinstance(profile, dict) else {}
+        if not isinstance(pitch_profile, dict):
+            pitch_profile = {}
+        pitch_shift = int(round(float(pitch_profile.get("recommended_vocal_pitch", 0))))
+    else:
+        pitch_shift = int(global_pitch_shift_semitones)
+
+    resolved_job_id = str(job_id or ctx.job_dir.name or ctx.song_title or "untitled_job")
+
+    return SongManifest(
+        schema_version="2.0",
+        job_id=resolved_job_id,
+        character_id=str(character_id),
+        global_pitch_shift_semitones=pitch_shift,
+        stems=stems,
+        phrases=list(phrases),
+    )

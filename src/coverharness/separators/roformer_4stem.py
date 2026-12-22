@@ -10,19 +10,19 @@ import time
 import shutil
 import subprocess
 from pathlib import Path
-from typing import Any, Dict, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
-from ..env import (
-    CACHE_DIR,
-    SEPARATOR_MODEL_DIR,
+from ..interfaces import JobContext, SeparatorPlugin
+from ..registry import SEPARATORS
+from ..schema.config import get_config
+from ..utils.audio import (
     free_cuda_cache,
     get_audio_duration,
     is_url,
     log_banner,
+    resample_audio,
     sanitize_filename,
 )
-from ..interfaces import JobContext, SeparatorPlugin
-from ..registry import SEPARATORS
 
 BS_ROFORMER_MODEL = "model_bs_roformer_ep_317_sdr_12.9755.ckpt"
 KARAOKE_MODEL = "mel_band_roformer_karaoke_aufr33_viperx_sdr_10.1956.ckpt"
@@ -60,6 +60,8 @@ def acquire_source_audio(
         if raw_mp3:
             print(f"[+] 抖音原曲 MP3 已归档: {raw_mp3}")
     elif is_url(source):
+        cfg = ctx.config if ctx.config is not None else get_config()
+        yt_cache_dir = cfg._resolve_path(cfg.paths.cache_dir) / "yt-dlp"
         title_env = os.environ.copy()
         title_env["PYTHONIOENCODING"] = "utf-8"
         title_res = subprocess.run(
@@ -69,7 +71,7 @@ def acquire_source_audio(
                 "yt_dlp",
                 "--no-playlist",
                 "--cache-dir",
-                str(CACHE_DIR / "yt-dlp"),
+                str(yt_cache_dir),
                 "--print",
                 "%(title)s",
                 source,
@@ -93,7 +95,7 @@ def acquire_source_audio(
                 "yt_dlp",
                 "--no-playlist",
                 "--cache-dir",
-                str(CACHE_DIR / "yt-dlp"),
+                str(yt_cache_dir),
                 "--ffmpeg-location",
                 str(Path(ctx.ffmpeg_bin).parent),
                 "-x",
@@ -447,6 +449,94 @@ def rescue_dereverb_dropouts(
     return spans
 
 
+def ensemble_blend_stems(
+    stem_paths: List[Path],
+    weights: Optional[List[float]] = None,
+    out_wav: Optional[Path] = None,
+) -> Path:
+    """
+    纯 numpy 多模型分离干声线性加权融合函数。
+    - 校验采样率一致（不一致时使用 utils.audio.resample_audio 自动对齐至首个文件采样率）；
+    - 支持 1D/2D 音频及不同长度对齐（截断至最短公共长度）；
+    - 按归一化权重在 float64 累加后写出 32-bit FLOAT WAV。
+    """
+    import numpy as np
+    import soundfile as sf
+
+    if not stem_paths:
+        raise ValueError("stem_paths 不能为空")
+
+    resolved_paths = [Path(p) for p in stem_paths]
+    for p in resolved_paths:
+        if not p.is_file():
+            raise FileNotFoundError(f"待融合干声文件不存在: {p}")
+
+    n_stems = len(resolved_paths)
+    if weights is None:
+        raw_weights = np.full(n_stems, 1.0 / float(n_stems), dtype=np.float64)
+    else:
+        if len(weights) != n_stems:
+            raise ValueError(f"weights 长度 ({len(weights)}) 必须与 stem_paths 长度 ({n_stems}) 一致")
+        raw_weights = np.asarray(weights, dtype=np.float64)
+        if np.any(raw_weights < 0.0) or not np.all(np.isfinite(raw_weights)):
+            raise ValueError("weights 必须为有限非负数")
+        w_sum = float(np.sum(raw_weights))
+        if w_sum <= 0.0:
+            raise ValueError("weights 总和必须大于 0")
+        raw_weights = raw_weights / w_sum
+
+    arrays: List[np.ndarray] = []
+    target_sr: Optional[int] = None
+    any_2d = False
+    max_channels = 1
+
+    for p in resolved_paths:
+        y, sr = sf.read(str(p), dtype="float32")
+        if y.size == 0:
+            raise ValueError(f"干声文件为空: {p}")
+        if target_sr is None:
+            target_sr = int(sr)
+        elif int(sr) != target_sr:
+            y = resample_audio(y, orig_sr=int(sr), target_sr=target_sr)
+        if y.ndim == 2:
+            any_2d = True
+            max_channels = max(max_channels, int(y.shape[1]))
+        elif y.ndim != 1:
+            raise ValueError(f"仅支持 1D 或 2D 音频数组: {p} (ndim={y.ndim})")
+        arrays.append(np.asarray(y, dtype=np.float32))
+
+    assert target_sr is not None
+
+    min_len = min(int(a.shape[0]) for a in arrays)
+    if min_len <= 0:
+        raise ValueError("对齐后的干声长度为 0")
+
+    if any_2d:
+        aligned: List[np.ndarray] = []
+        for a in arrays:
+            seg = a[:min_len]
+            if seg.ndim == 1:
+                seg = np.repeat(seg[:, None], max_channels, axis=1)
+            elif seg.shape[1] == 1 and max_channels > 1:
+                seg = np.repeat(seg, max_channels, axis=1)
+            elif seg.shape[1] != max_channels:
+                raise ValueError(f"声道数不兼容: 期望 {max_channels}, 实际 {seg.shape[1]}")
+            aligned.append(seg)
+        acc = np.zeros((min_len, max_channels), dtype=np.float64)
+    else:
+        aligned = [a[:min_len] for a in arrays]
+        acc = np.zeros(min_len, dtype=np.float64)
+
+    for arr, w in zip(aligned, raw_weights):
+        acc += arr.astype(np.float64) * float(w)
+
+    blended = acc.astype(np.float32)
+    out_path = Path(out_wav) if out_wav is not None else (resolved_paths[0].parent / f"{resolved_paths[0].stem}_ensemble.wav")
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    sf.write(str(out_path), blended, target_sr, subtype="FLOAT")
+    return out_path
+
+
 @SEPARATORS.register("roformer_4stem")
 class Roformer4StemSeparator(SeparatorPlugin):
     """BS-RoFormer + Mel-Band RoFormer Karaoke + Dereverb Mel-Band RoFormer 四轨高精分离插件"""
@@ -455,6 +545,10 @@ class Roformer4StemSeparator(SeparatorPlugin):
 
     def separate(self, ctx: JobContext, params: Dict[str, Any]) -> Dict[str, Path]:
         from audio_separator.separator import Separator
+
+        cfg = ctx.config if ctx.config is not None else get_config()
+        separator_model_dir = cfg.separator_model_dir
+        separator_model_dir.mkdir(parents=True, exist_ok=True)
 
         t0 = time.perf_counter()
         log_banner("Stage 1b [四轨高精人声分离: roformer_4stem]")
@@ -481,7 +575,7 @@ class Roformer4StemSeparator(SeparatorPlugin):
         # IEEE 32-bit float (pcm_f32le) 误解析为 int32 导致波形严重畸变，并将输出偷偷截断为 int16。
         sep1 = Separator(
             output_dir=str(ctx.job_dir),
-            model_file_dir=str(SEPARATOR_MODEL_DIR),
+            model_file_dir=str(separator_model_dir),
             output_format="WAV",
             normalization_threshold=1.0,
             use_soundfile=True,
@@ -506,7 +600,7 @@ class Roformer4StemSeparator(SeparatorPlugin):
         # 2. 剥离副歌和声/伴唱
         sep2 = Separator(
             output_dir=str(ctx.job_dir),
-            model_file_dir=str(SEPARATOR_MODEL_DIR),
+            model_file_dir=str(separator_model_dir),
             output_format="WAV",
             normalization_threshold=1.0,
             use_soundfile=True,
@@ -574,7 +668,7 @@ class Roformer4StemSeparator(SeparatorPlugin):
         raw_der = ctx.job_dir / "dereverb_raw.wav"
         sep3 = Separator(
             output_dir=str(ctx.job_dir),
-            model_file_dir=str(SEPARATOR_MODEL_DIR),
+            model_file_dir=str(separator_model_dir),
             output_format="WAV",
             normalization_threshold=1.0,
             use_soundfile=True,
@@ -622,7 +716,7 @@ class Roformer4StemSeparator(SeparatorPlugin):
             print(f"[*] [Debleed] 对纯伴奏执行二次去渗漏: {debleed_model}")
             sep_db = Separator(
                 output_dir=str(ctx.job_dir),
-                model_file_dir=str(SEPARATOR_MODEL_DIR),
+                model_file_dir=str(separator_model_dir),
                 output_format="WAV",
                 normalization_threshold=1.0,
                 use_soundfile=True,
@@ -647,7 +741,7 @@ class Roformer4StemSeparator(SeparatorPlugin):
             print(f"[*] [Aspiration] 剥离人声气口轨: {asp_model}")
             sep_asp = Separator(
                 output_dir=str(ctx.job_dir),
-                model_file_dir=str(SEPARATOR_MODEL_DIR),
+                model_file_dir=str(separator_model_dir),
                 output_format="WAV",
                 normalization_threshold=1.0,
                 use_soundfile=True,
