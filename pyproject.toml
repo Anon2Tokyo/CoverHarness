@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "coverharness"
-version = "0.2.1"
+version = "2.0.0"
 description = "The Agent-Native, pluggable AI voice cover harness with acoustic profiling, declarative recipes, section-aware conversion/mixing, and automated quality gates."
 readme = "README.md"
 license = { text = "MIT" }
@@ -37,6 +37,7 @@ dependencies = [
     "soundfile>=0.12",
     "librosa>=0.10",
     "pedalboard>=0.9",
+    "pydantic>=2.0",
     "tomli>=2.0; python_version < '3.11'",
 ]
 
@@ -52,6 +53,30 @@ dev = [
 
 [project.scripts]
 coverharness = "coverharness.cli:main"
+
+# External plugin discovery groups (loaded via importlib.metadata.entry_points).
+# Built-in plugins register via package imports to avoid circular imports or editable-install issues.
+# Third-party packages register classes under any of the 7 groups below:
+[project.entry-points."coverharness.runtime_backends"]
+# my_backend = "my_pkg.runtime:MyRuntimeBackend"
+
+[project.entry-points."coverharness.separators"]
+# my_separator = "my_pkg.separators:MySeparator"
+
+[project.entry-points."coverharness.analyzers"]
+# my_analyzer = "my_pkg.analyzers:MyAnalyzer"
+
+[project.entry-points."coverharness.converters"]
+# my_converter = "my_pkg.converters:MyConverter"
+
+[project.entry-points."coverharness.dsp_nodes"]
+# my_dsp = "my_pkg.dsp:MyDspNode"
+
+[project.entry-points."coverharness.auditors"]
+# my_auditor = "my_pkg.auditors:MyAuditor"
+
+[project.entry-points."coverharness.judges"]
+# my_judge = "my_pkg.judges:MyJudge"
 
 [project.urls]
 Homepage = "https://github.com/Anon2Tokyo/CoverHarness"

@@ -1,13 +1,18 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-coverharness/interfaces.py - 五大可插拔环节的统一抽象基类与任务上下文
+coverharness/interfaces.py - 七大可插拔环节的统一抽象基类与任务上下文
 """
+
+from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Dict, List, Optional
+
+if TYPE_CHECKING:
+    from .schema.config import CoverHarnessConfig
 
 
 @dataclass
@@ -20,6 +25,11 @@ class JobContext:
     character: Optional[str] = None
     song_title: str = "untitled_track"
     metadata: Dict[str, Any] = field(default_factory=dict)
+    config: Optional[CoverHarnessConfig] = None
+
+    @property
+    def manifest_path(self) -> Path:
+        return self.job_dir / "manifest.json"
 
     @property
     def input_wav(self) -> Path:
@@ -142,3 +152,43 @@ class AuditorPlugin(ABC):
         params: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """返回包含 passed(bool), warnings(list), metrics(dict) 的质检报告。"""
+
+
+class RuntimeBackend(ABC):
+    """算力执行后端插件基类（local_worker / colab_worker / ssh_worker）。"""
+
+    plugin_name: str = ""
+    description: str = ""
+
+    @abstractmethod
+    def is_available(self) -> bool:
+        """检查当前算力后端是否可用。"""
+        ...
+
+    @abstractmethod
+    def submit(self, job_spec: Dict[str, Any]) -> Dict[str, Any]:
+        """提交执行任务并返回结构化结果字典。"""
+        ...
+
+    @abstractmethod
+    def release(self) -> None:
+        """释放远端或本地独占算力资源（如 Colab unassign）。"""
+        ...
+
+
+class JudgePlugin(ABC):
+    """主观盲听优选裁判插件基类（subagent_handoff / api_audio_judge / noop_judge）。"""
+
+    plugin_name: str = ""
+    description: str = ""
+
+    @abstractmethod
+    def judge_phrase(
+        self,
+        ctx: JobContext,
+        phrase: Any,
+        candidates: List[Any],
+        params: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """对单句候选音频执行优选或发起盲听握手，返回结构化判决结果。"""
+        ...

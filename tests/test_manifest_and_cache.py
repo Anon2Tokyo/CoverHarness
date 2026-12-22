@@ -511,3 +511,86 @@ def test_utils_f0_migrated_verbatim():
     dst_bytes = (REPO_ROOT / "src" / "coverharness" / "utils" / "f0.py").read_bytes()
     assert src_bytes == dst_bytes
     assert callable(extract_f0_contour) and callable(estimate_vibrato)
+
+
+def test_content_addressable_cache(tmp_path: Path):
+    from coverharness.core.cache import ContentAddressableCache
+
+    cache_dir = tmp_path / "cas_cache"
+    cache = ContentAddressableCache(cache_dir)
+    # Initializing cache must not eagerly create directory
+    assert not cache_dir.exists()
+
+    # Key order independence (including nested dicts)
+    key_a = ContentAddressableCache.make_key(
+        source_sha256="a" * 64,
+        engine="rvc_applio",
+        sub_persona="clean",
+        seed=42,
+        params={"b": 2, "a": 1, "nested": {"y": True, "x": 0.5}},
+        character_id="demo_char",
+    )
+    key_b = ContentAddressableCache.make_key(
+        source_sha256="a" * 64,
+        engine="rvc_applio",
+        sub_persona="clean",
+        seed=42,
+        params={"nested": {"x": 0.5, "y": True}, "a": 1, "b": 2},
+        character_id="demo_char",
+    )
+    assert len(key_a) == 64
+    assert key_a == key_b
+
+    # Sensitivity to any field change
+    assert (
+        ContentAddressableCache.make_key("a" * 64, "rvc_applio", "clean", 43, {"a": 1, "b": 2, "nested": {"x": 0.5, "y": True}}, "demo_char")
+        != key_a
+    )
+    assert (
+        ContentAddressableCache.make_key("a" * 64, "yingmusic_svc", "clean", 42, {"a": 1, "b": 2, "nested": {"x": 0.5, "y": True}}, "demo_char")
+        != key_a
+    )
+    assert (
+        ContentAddressableCache.make_key("a" * 64, "rvc_applio", "belt", 42, {"a": 1, "b": 2, "nested": {"x": 0.5, "y": True}}, "demo_char")
+        != key_a
+    )
+    assert (
+        ContentAddressableCache.make_key("a" * 64, "rvc_applio", "clean", 42, {"a": 1, "b": 2, "nested": {"x": 0.5, "y": True}}, "other_char")
+        != key_a
+    )
+    assert (
+        ContentAddressableCache.make_key("f" * 64, "rvc_applio", "clean", 42, {"a": 1, "b": 2, "nested": {"x": 0.5, "y": True}}, "demo_char")
+        != key_a
+    )
+
+    # Miss -> Put -> Hit cycle
+    assert cache.has(key_a) is False
+    assert cache.get(key_a) is None
+    assert cache.get_metadata(key_a) is None
+
+    sr = 44100
+    t = np.linspace(0.0, 0.25, int(sr * 0.25), endpoint=False, dtype=np.float32)
+    wave = (0.2 * np.sin(2.0 * np.pi * 440.0 * t)).astype(np.float32)
+    src_wav = tmp_path / "take.wav"
+    sf.write(str(src_wav), wave, sr, subtype="PCM_16")
+    expected_sha = hashlib.sha256(src_wav.read_bytes()).hexdigest()
+
+    meta = {"engine": "rvc_applio", "seed": 42, "note": "unit_test"}
+    artifact = cache.put(key_a, src_wav, metadata=meta)
+    assert artifact.sample_rate == 44100
+    assert artifact.channels == 1
+    assert artifact.duration_ms == 250
+    assert artifact.sha256 == expected_sha
+    assert artifact.uri.parent == (cache_dir / key_a[:2]).resolve()
+    assert artifact.uri.name == f"{key_a}.wav"
+
+    assert cache.has(key_a) is True
+    cached_path = cache.get(key_a)
+    assert cached_path is not None and cached_path.resolve() == artifact.uri.resolve()
+    assert cache.get_metadata(key_a) == meta
+
+    # Invalid keys rejected
+    with pytest.raises(ValueError):
+        cache.has("../escape")
+    with pytest.raises(ValueError):
+        cache.get("a")
